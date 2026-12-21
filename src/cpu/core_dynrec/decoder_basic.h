@@ -1435,6 +1435,9 @@ static void drc_track_flags(Bitu opcode) {
 }
 
 static Bitu mf_functions_num=0;
+// the queued entry of the instruction whose host flags are current (see
+// drc_hf_pos in the ARM backend), or -1
+static int drc_hf_mf=-1;
 static struct {
 	uint8_t* pos;
 	void* fct_ptr;
@@ -1446,6 +1449,7 @@ static void InitFlagsOptimization(void) {
 	drc_prev_op_start=(PhysPt)~0u;
 	mf_functions_num=0;
 	drc_known_type=0;
+	drc_hf_mf=-1;
 #ifdef DRC_INLINE_LAZY_FLAGS
 	drc_hf_pos=NULL;
 #endif
@@ -1460,6 +1464,7 @@ static void InvalidateFlags(void) {
 		gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
 	}
 	mf_functions_num=0;
+	drc_hf_mf=-1;
 #endif
 }
 
@@ -1474,6 +1479,7 @@ template <typename T> static void InvalidateFlags(const T current_simple_functio
 		gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
 	}
 	mf_functions_num=1;
+	drc_hf_mf=-1;
 	mf_functions[0].pos=cache.pos;
 	mf_functions[0].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
 	mf_functions[0].ftype=flags_type;
@@ -1513,5 +1519,6 @@ static void AcquireFlags(Bitu flags_mask) {
 
 #ifdef DRC_FLAGS_INVALIDATION
 	mf_functions_num=0;
+	drc_hf_mf=-1;
 #endif
 }

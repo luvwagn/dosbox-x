@@ -269,6 +269,11 @@ static Bitu drc_hf_type=0;
 // first instruction of every inline sequence (0: none emitted yet)
 static uint32_t drc_inline_flags_sig=0;
 
+// set in a queued entry's flags type (decoder_basic.h, mf_functions): a later
+// instruction takes its carry from the host's flags this one sets, so when
+// its lazy flags turn out to be unused it must still set the host's
+#define DRC_FT_KEEP_S 0x40000000u
+
 // around code that leaves the host's flags alone
 #define DRC_HF_KEEP_BEGIN const bool drc_hf_keep=(drc_hf_pos==cache.pos)
 #define DRC_HF_KEEP_END do { if (drc_hf_keep) drc_hf_pos=cache.pos; } while (0)
@@ -1157,6 +1162,16 @@ static bool gen_known_carry_to_temp1(Bitu known_type) {
 	return true;
 }
 
+// the host's flags are those of the last inline operation and hold its carry
+static bool drc_hf_has_carry(void) {
+	uint32_t shift;
+	bool discard;
+	intptr_t off;
+	if (drc_hf_pos!=cache.pos || !drc_inline_flags_offset(&off)) return false;
+	const int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
+	return hk==DRC_IF_ADD || hk==DRC_IF_SUB || drc_hf_type==t_ADCd || drc_hf_type==t_SBBd;
+}
+
 // 32-bit ADC or SBB of FC_OP1 and FC_OP2 into FC_RETOP with its lazy flags,
 // when the carry is known (gen_known_carry_to_temp1); returns false and emits
 // nothing otherwise. *op_at is where, in bytes from the start, the part
@@ -1187,6 +1202,7 @@ static bool gen_inline_flags_adc(Bitu flags_type,Bitu known_type,uint32_t *op_at
 	return true;
 }
 #else
+static bool drc_hf_has_carry(void) { return false; }
 static bool gen_inline_flags_adc(Bitu,Bitu,uint32_t *) { return false; }
 #endif
 
@@ -1306,12 +1322,15 @@ static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
 // called when a call to a function can be replaced by a
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+	// the host's flags of this instruction are used by a later one
+	const uint32_t s_bit=(flags_type & DRC_FT_KEEP_S) ? 0u : 0x00100000u;	// cleared from the operation unless kept
+	flags_type&=~(Bitu)DRC_FT_KEEP_S;
 #if C_TARGETCPU == ARMV7LE
 	if ((flags_type>>8) && ((flags_type&0xff)==t_ADCd || (flags_type&0xff)==t_SBBd)) {
 		// gen_inline_flags_adc: bits 8-15 its length in words, bits 16-23 the
 		// offset in words of the part that becomes the operation alone
 		const uint32_t len=(uint32_t)((flags_type>>8)&0xff)*4, at=(uint32_t)((flags_type>>16)&0xff)*4;
-		*(uint32_t*)(pos+at)=*(uint32_t*)(pos+at+12) & ~0x00100000u;	// adc/sbc FC_RETOP, a1, a2
+		*(uint32_t*)(pos+at)=*(uint32_t*)(pos+at+12) & ~s_bit;	// adc/sbc FC_RETOP, a1, a2
 		*(uint32_t*)(pos+at+4)=B_FWD(len-at-4-8);
 		return;
 	}
@@ -1345,17 +1364,23 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 		bool discard;
 		const int kind=drc_inline_flags_kind(flags_type,&shift,&discard);
 		(void)fct_ptr;
-		if (discard) {
+		if (discard && s_bit) {
 			*(uint32_t*)pos=B_FWD((shift ? 32 : 24)-8);			// b past the sequence
 		} else if (!shift) {
-			*(uint32_t*)pos=*(uint32_t*)(pos+8) & ~0x00100000u;		// <op> FC_RETOP, a1, a2
+			*(uint32_t*)pos=*(uint32_t*)(pos+8) & ~s_bit;			// <op> FC_RETOP, a1, a2
 			*(uint32_t*)(pos+4)=B_FWD(24-4-8);
 		} else if (kind==DRC_IF_LOGIC) {
+			const uint32_t flags=*(uint32_t*)(pos+16);
 			*(uint32_t*)pos=*(uint32_t*)(pos+8);				// <op> FC_RETOP, a1, a2
 			*(uint32_t*)(pos+4)=*(uint32_t*)(pos+12);			// uxtb/uxth
-			*(uint32_t*)(pos+8)=B_FWD(32-8-8);
+			if (s_bit) {
+				*(uint32_t*)(pos+8)=B_FWD(32-8-8);
+			} else {
+				*(uint32_t*)(pos+8)=flags;				// movs temp1, FC_RETOP, lsl #shift
+				*(uint32_t*)(pos+12)=B_FWD(32-12-8);
+			}
 		} else {
-			const uint32_t op=*(uint32_t*)(pos+12) & ~0x00100000u, back=*(uint32_t*)(pos+16);
+			const uint32_t op=*(uint32_t*)(pos+12) & ~s_bit, back=*(uint32_t*)(pos+16);
 			*(uint32_t*)pos=*(uint32_t*)(pos+8);				// mov temp1, a1, lsl #shift
 			*(uint32_t*)(pos+4)=op;						// <op> temp1, temp1, a2, lsl #shift
 			*(uint32_t*)(pos+8)=back;					// mov FC_RETOP, temp1, lsr #shift
@@ -1659,7 +1684,9 @@ static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
 // this function does not use FC_OP1/FC_OP2 as dest_reg as these
 // registers might not be directly byte-accessible on some architectures
 static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
+	DRC_HF_KEEP_BEGIN;
 	cache_addd( LDRB_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrb dest_reg, [FC_REGS_ADDR, #index]
+	DRC_HF_KEEP_END;
 }
 
 // move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR
@@ -1667,7 +1694,9 @@ static void gen_mov_regbyte_to_reg_low(HostReg dest_reg,Bitu index) {
 // this function can use FC_OP1/FC_OP2 as dest_reg which are
 // not directly byte-accessible on some architectures
 static void gen_mov_regbyte_to_reg_low_canuseword(HostReg dest_reg,Bitu index) {
+	DRC_HF_KEEP_BEGIN;
 	cache_addd( LDRB_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrb dest_reg, [FC_REGS_ADDR, #index]
+	DRC_HF_KEEP_END;
 }
 
 
@@ -1703,7 +1732,9 @@ static void gen_mov_regword_from_reg(HostReg src_reg,Bitu index,bool dword) {
 
 // move the lowest 8bit of a register into cpu_regs[index] using FC_REGS_ADDR
 static void gen_mov_regbyte_from_reg_low(HostReg src_reg,Bitu index) {
+	DRC_HF_KEEP_BEGIN;
 	cache_addd( STRB_IMM(src_reg, FC_REGS_ADDR, index) );      // strb src_reg, [FC_REGS_ADDR, #index]
+	DRC_HF_KEEP_END;
 }
 
 #endif
