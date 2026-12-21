@@ -743,22 +743,30 @@ static uint32_t DRC_CALL_CONV dynrec_load_cf_keep(uint32_t op) {
 	return op;
 }
 
+// 32-bit INC/DEC inline where the backend can; the length of the sequence
+// goes into the queued entry (above the flags type) for when it is cut down
+// to the addition
+#if defined(DRC_INLINE_LAZY_FLAGS) && defined(DRC_FLAGS_INVALIDATION)
+# define DRC_INLINE_INCDEC_OR_CALL(type,func) do { \
+		const uint8_t *seq_start=cache.pos; \
+		if (gen_inline_flags_incdec(type,dynrec_load_cf_keep,drc_known_type)) \
+			mf_functions[mf_functions_num-1].ftype|=(Bitu)((cache.pos-seq_start)/4)<<8; \
+		else gen_call_function_raw(func); \
+	} while (0)
+#else
+# define DRC_INLINE_INCDEC_OR_CALL(type,func) gen_call_function_raw(func)
+#endif
+
 static void dyn_sop_word_gencall(SingleOps op,bool dword) {
 	if (dword) {
 		switch (op) {
 			case SOP_INC:
 				InvalidateFlagsPartially(dynrec_inc_dword_simple,t_INCd);
-#ifdef DRC_INLINE_LAZY_FLAGS
-				if (!gen_inline_flags_incdec(t_INCd,dynrec_load_cf_keep))
-#endif
-				gen_call_function_raw(dynrec_inc_dword);
+				DRC_INLINE_INCDEC_OR_CALL(t_INCd,dynrec_inc_dword);
 				break;
 			case SOP_DEC:
 				InvalidateFlagsPartially(dynrec_dec_dword_simple,t_DECd);
-#ifdef DRC_INLINE_LAZY_FLAGS
-				if (!gen_inline_flags_incdec(t_DECd,dynrec_load_cf_keep))
-#endif
-				gen_call_function_raw(dynrec_dec_dword);
+				DRC_INLINE_INCDEC_OR_CALL(t_DECd,dynrec_dec_dword);
 				break;
 			case SOP_NOT:
 				gen_call_function_raw(dynrec_not_dword);
@@ -1371,13 +1379,21 @@ static void dyn_dpshift_word_gencall(bool left) {
 	}
 }
 
-static void dyn_dpshift_dword_gencall(bool left) {
+// count: the shift count when it is an immediate value, otherwise 0. A
+// backend that defines DRC_INLINE_DSHIFT gets it in the bits above the
+// lazy flags type, and can shift inline when the flags are not needed.
+static void dyn_dpshift_dword_gencall(bool left,Bitu count=0) {
+#ifdef DRC_INLINE_DSHIFT
+	count=(count&0x1f)<<8;
+#else
+	count=0;
+#endif
 	if (left) {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshl_dword,FC_OP3);
-		InvalidateFlagsPartially(dynrec_dshl_dword_simple,proc_addr,t_DSHLd);
+		InvalidateFlagsPartially(dynrec_dshl_dword_simple,proc_addr,t_DSHLd|count);
 	} else {
 		DRC_PTR_SIZE_IM proc_addr=gen_call_function_R3(dynrec_dshr_dword,FC_OP3);
-		InvalidateFlagsPartially(dynrec_dshr_dword_simple,proc_addr,t_DSHRd);
+		InvalidateFlagsPartially(dynrec_dshr_dword_simple,proc_addr,t_DSHRd|count);
 	}
 }
 
@@ -1501,14 +1517,20 @@ static DRC_PTR_SIZE_IM dyn_branch_on_known_flags(BranchTypes btype,Bitu type) {
 		}
 	}
 
-	gen_mov_dword_to_reg_imm(temp1,(uint32_t)&lflags);
+	intptr_t off=0;
+	HostReg base=FC_REGS_ADDR;
+	if (!drc_lflags_offset(&off)) {
+		off=0;
+		base=temp1;
+		gen_mov_dword_to_reg_imm(temp1,(uint32_t)&lflags);
+	}
 	if (kind==K_SUB) {
-		cache_addd( LDR_IMM(HOST_a1,temp1,offsetof(LazyFlags,var1)) );
-		cache_addd( LDR_IMM(HOST_a2,temp1,offsetof(LazyFlags,var2)) );
+		cache_addd( LDR_IMM(HOST_a1,base,off+offsetof(LazyFlags,var1)) );
+		cache_addd( LDR_IMM(HOST_a2,base,off+offsetof(LazyFlags,var2)) );
 		if (shift) cache_addd( MOV_REG_LSL_IMM(HOST_a1,HOST_a1,shift) );
 		cache_addd( 0xe1500000u + (HOST_a1 << 16) + HOST_a2 + (shift << 7) );	// cmp a1, a2, lsl #shift
 	} else {
-		cache_addd( LDR_IMM(HOST_a1,temp1,offsetof(LazyFlags,res)) );
+		cache_addd( LDR_IMM(HOST_a1,base,off+offsetof(LazyFlags,res)) );
 		if (shift) cache_addd( MOV_REG_LSL_IMM(HOST_a1,HOST_a1,shift) );
 		cache_addd( CMP_IMM(HOST_a1,0,0) );
 	}

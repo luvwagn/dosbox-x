@@ -564,9 +564,13 @@ static void dyn_dshift_ev_gv(bool left,bool immediate) {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
 	}
 	MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
-	if (immediate) gen_mov_byte_to_reg_low_imm(FC_OP3,decode_fetchb());
+	Bitu count=0;
+	if (immediate) {
+		count=decode_fetchb();
+		gen_mov_byte_to_reg_low_imm(FC_OP3,(uint8_t)count);
+	}
 	else MOV_REG_BYTE_TO_HOST_REG_LOW(FC_OP3,DRC_REG_ECX,0);
-	if (decode.big_op) dyn_dpshift_dword_gencall(left);
+	if (decode.big_op) dyn_dpshift_dword_gencall(left,count);
 	else dyn_dpshift_word_gencall(left);
 
 	if (decode.modrm.mod<3) {
@@ -1129,9 +1133,9 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	if (!data)
 #endif
 #ifdef DRC_BRANCH_ON_KNOWN_FLAGS
-	// the instruction just before this jump set the flags in a known way
-	if (drc_branch_on_known_flags && drc_flagsrc_op!=(PhysPt)~0u && drc_flagsrc_op==drc_prev_op_start)
-		data=dyn_branch_on_known_flags(btype,drc_flagsrc_type);
+	// the lazy flags type at this jump is known
+	if (drc_branch_on_known_flags && drc_known_type!=0)
+		data=dyn_branch_on_known_flags(btype,drc_known_type);
 #endif
 	if (!data) {
 		dyn_branchflag_to_reg(btype);

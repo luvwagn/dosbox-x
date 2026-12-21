@@ -734,7 +734,9 @@ static void dyn_check_trapflag(void) {
 
 
 
-#ifdef C_AAR
+// counting every memory access costs about five instructions each: only
+// when asked for at build time
+#if defined(C_AAR) && defined(AARPROF_HOT_COUNTERS)
 #define AARPROF_COUNT_DRC(c) AARPROF_COUNT(c)
 #else
 #define AARPROF_COUNT_DRC(c) do { } while (0)
@@ -1392,6 +1394,46 @@ static PhysPt drc_flagsrc_op=(PhysPt)~0u;
 static Bitu drc_flagsrc_type=0;
 static PhysPt drc_prev_op_start=(PhysPt)~0u;
 
+// The lazy flags type that is current after the instructions translated so
+// far in this block, or 0 (t_UNKNOWN) when that is not known. It is known
+// after an instruction that sets the flags through InvalidateFlags, and
+// stays known across instructions that leave the flags alone (see
+// drc_track_flags). Code that follows may then read lflags without asking
+// what is in it: a conditional jump tests the saved operands itself, and
+// INC/DEC fetch the carry flag without a call.
+static Bitu drc_known_type=0;
+static Bitu drc_dual_code=0;	// second byte of the last 0x0f opcode
+
+// called after each translated instruction
+static void drc_track_flags(Bitu opcode) {
+	if (drc_flagsrc_op==decode.op_start) {
+		drc_known_type=drc_flagsrc_type&0xff;
+		return;
+	}
+	bool neutral;
+	switch (opcode) {
+		case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:	// push reg
+		case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:	// pop reg
+		case 0x68: case 0x6a:								// push imm
+		case 0x86: case 0x87:								// xchg
+		case 0x88: case 0x89: case 0x8a: case 0x8b:				// mov
+		case 0x8d:										// lea
+		case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:	// nop, xchg
+		case 0x98: case 0x99:								// cbw, cwd
+		case 0xa0: case 0xa1: case 0xa2: case 0xa3:				// mov moffs
+		case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7:
+		case 0xb8: case 0xb9: case 0xba: case 0xbb: case 0xbc: case 0xbd: case 0xbe: case 0xbf:	// mov reg,imm
+		case 0xc6: case 0xc7:								// mov rm,imm
+			neutral=true; break;
+		case 0x0f:
+			neutral=(drc_dual_code==0xb6 || drc_dual_code==0xb7 || drc_dual_code==0xbe || drc_dual_code==0xbf);	// movzx, movsx
+			break;
+		default:
+			neutral=false; break;
+	}
+	if (!neutral) drc_known_type=0;
+}
+
 static Bitu mf_functions_num=0;
 static struct {
 	uint8_t* pos;
@@ -1403,6 +1445,7 @@ static void InitFlagsOptimization(void) {
 	drc_flagsrc_op=(PhysPt)~0u;
 	drc_prev_op_start=(PhysPt)~0u;
 	mf_functions_num=0;
+	drc_known_type=0;
 #ifdef DRC_INLINE_LAZY_FLAGS
 	drc_hf_pos=NULL;
 #endif

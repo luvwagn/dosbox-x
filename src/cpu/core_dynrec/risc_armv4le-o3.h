@@ -256,6 +256,10 @@ static Bits get_min_imm_gen_len(uint32_t imm) {
 
 // lazy flags set inline (see gen_inline_flags_dop)
 #define DRC_INLINE_LAZY_FLAGS 1
+#if C_TARGETCPU == ARMV7LE
+// SHLD/SHRD by a constant are shifted inline when their flags are not needed
+#define DRC_INLINE_DSHIFT 1
+#endif
 bool drc_inline_lazy_flags=true;	// [cpu] dynrec inline flags
 
 // the cache position up to which the host's flags are those of the last
@@ -1028,9 +1032,14 @@ static int drc_inline_flags_kind(Bitu flags_type,uint32_t *shift,bool *discard) 
 	}
 }
 
-static bool drc_inline_flags_offset(intptr_t *off) {
+// lflags can be addressed from FC_REGS_ADDR
+static bool drc_lflags_offset(intptr_t *off) {
 	*off=(intptr_t)((uintptr_t)&lflags-(uintptr_t)&cpu_regs);
-	return drc_inline_lazy_flags && *off>=0 && *off+(intptr_t)sizeof(LazyFlags)<=4096;
+	return *off>=0 && *off+(intptr_t)sizeof(LazyFlags)<=4096;
+}
+
+static bool drc_inline_flags_offset(intptr_t *off) {
+	return drc_lflags_offset(off) && drc_inline_lazy_flags;
 }
 
 // FC_RETOP = FC_OP1 <op> FC_OP2 with the lazy flags of type flags_type;
@@ -1095,30 +1104,53 @@ static bool gen_inline_flags_dop(Bitu flags_type) {
 	return true;
 }
 
-// 32-bit INC or DEC of FC_OP1 into FC_RETOP with its lazy flags (52 bytes).
-// These keep the carry flag: unless the lazy flags already hold it in the
-// flags register (type unknown, INC or DEC), load_cf(op) is called first; it
-// must put CF there and return op.
-//   ldr ip, lflags.type; cmp ip, #t_UNKNOWN; subne ip, ip, #t_INCb;
-//   cmpne ip, #(t_DECd-t_INCb); bls +2; movw/movt ip, #load_cf; blx ip;
-//   str a1, lflags.var1; adds/subs a1, a1, #1; str a1, lflags.res;
-//   mov ip, #type; str ip, lflags.type
-static uint32_t drc_inline_incdec_sig=0;
+// 32-bit INC or DEC of FC_OP1 into FC_RETOP with its lazy flags. These keep
+// the carry flag, so it first has to be in the flags register:
+// - known_type (the lazy flags type before this instruction, 0 when not
+//   known) is INC or DEC: it is there already;
+// - a logic operation: it is clear;
+// - ADD, SUB or CMP: it is worked out from the saved operands;
+// - otherwise the type is looked at when the code runs, and unless it is
+//   unknown, INC or DEC, load_cf(op) is called, which must put CF into the
+//   flags register and return op.
+// Then: str a1, lflags.var1; adds/subs a1, a1, #1; str a1, lflags.res;
+//       mov ip, #type; str ip, lflags.type
 #if C_TARGETCPU == ARMV7LE
-template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const T load_cf) {
+template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const T load_cf,Bitu known_type) {
 	intptr_t off;
+	uint32_t shift;
+	bool discard;
+	const uint32_t fo=(uint32_t)offsetof(CPU_Regs,flags);
 
 	if (flags_type!=t_INCd && flags_type!=t_DECd) return false;
 	if (!drc_inline_flags_offset(&off)) return false;
-	drc_inline_incdec_sig=LDR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type));
-	cache_addd( drc_inline_incdec_sig );      // ldr temp1, [FC_REGS_ADDR, #lflags.type]
-	cache_addd( CMP_IMM(temp1, t_UNKNOWN, 0) );      // cmp temp1, #t_UNKNOWN
-	cache_addd( (SUB_IMM(temp1, temp1, t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // subne temp1, temp1, #t_INCb
-	cache_addd( (CMP_IMM(temp1, t_DECd-t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // cmpne temp1, #(t_DECd-t_INCb)
-	cache_addd( 0x9a000002u );      // bls past the call
-	cache_addd( MOVW(temp1, ((uint32_t)load_cf) & 0xffff) );      // movw temp1, #(load_cf & 0xffff)
-	cache_addd( MOVT(temp1, ((uint32_t)load_cf) >> 16) );      // movt temp1, #(load_cf >> 16)
-	cache_addd( BLX_REG(temp1) );      // blx temp1
+	const int kind=drc_inline_flags_kind(known_type,&shift,&discard);
+	if (known_type>=t_INCb && known_type<=t_DECd) {
+		// CF is in the flags register
+	} else if (kind==DRC_IF_LOGIC) {
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, fo) );      // ldr temp1, [FC_REGS_ADDR, #flags]
+		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );      // bic temp1, temp1, #1
+		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, fo) );      // str temp1, [FC_REGS_ADDR, #flags]
+	} else if (kind==DRC_IF_ADD || kind==DRC_IF_SUB) {
+		// carry of an addition: result < first operand; borrow of a subtraction: first < second
+		cache_addd( LDR_IMM(HOST_a2, FC_REGS_ADDR, off+(kind==DRC_IF_ADD ? offsetof(LazyFlags,res) : offsetof(LazyFlags,var1))) );
+		cache_addd( LDR_IMM(HOST_a3, FC_REGS_ADDR, off+(kind==DRC_IF_ADD ? offsetof(LazyFlags,var1) : offsetof(LazyFlags,var2))) );
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, fo) );      // ldr temp1, [FC_REGS_ADDR, #flags]
+		if (shift) cache_addd( MOV_REG_LSL_IMM(HOST_a2, HOST_a2, shift) );      // mov a2, a2, lsl #shift
+		cache_addd( 0xe1500000u + (HOST_a2 << 16) + HOST_a3 + (shift << 7) );      // cmp a2, a3, lsl #shift
+		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );      // bic temp1, temp1, #1
+		cache_addd( (ORR_IMM(temp1, temp1, 1, 0) & 0x0fffffffu) | 0x30000000u );      // orrcc temp1, temp1, #1
+		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, fo) );      // str temp1, [FC_REGS_ADDR, #flags]
+	} else {
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // ldr temp1, [FC_REGS_ADDR, #lflags.type]
+		cache_addd( CMP_IMM(temp1, t_UNKNOWN, 0) );      // cmp temp1, #t_UNKNOWN
+		cache_addd( (SUB_IMM(temp1, temp1, t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // subne temp1, temp1, #t_INCb
+		cache_addd( (CMP_IMM(temp1, t_DECd-t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // cmpne temp1, #(t_DECd-t_INCb)
+		cache_addd( 0x9a000002u );      // bls past the call
+		cache_addd( MOVW(temp1, ((uint32_t)load_cf) & 0xffff) );      // movw temp1, #(load_cf & 0xffff)
+		cache_addd( MOVT(temp1, ((uint32_t)load_cf) >> 16) );      // movt temp1, #(load_cf >> 16)
+		cache_addd( BLX_REG(temp1) );      // blx temp1
+	}
 	cache_addd( STR_IMM(HOST_a1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1)) );      // str a1, [FC_REGS_ADDR, #lflags.var1]
 	cache_addd( (flags_type==t_INCd ? ADD_IMM(FC_RETOP, HOST_a1, 1, 0) : SUB_IMM(FC_RETOP, HOST_a1, 1, 0)) | 0x00100000u );      // adds/subs FC_RETOP, a1, #1
 	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );      // str FC_RETOP, [FC_REGS_ADDR, #lflags.res]
@@ -1129,7 +1161,7 @@ template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const 
 	return true;
 }
 #else
-template <typename T> static bool gen_inline_flags_incdec(Bitu,const T) { return false; }
+template <typename T> static bool gen_inline_flags_incdec(Bitu,const T,Bitu) { return false; }
 #endif
 
 // A branch on the host's flags when they are still those of the last inline
@@ -1167,6 +1199,30 @@ static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
 // called when a call to a function can be replaced by a
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+#if C_TARGETCPU == ARMV7LE
+	if ((flags_type>>8) && ((flags_type&0xff)==t_INCd || (flags_type&0xff)==t_DECd)) {
+		// gen_inline_flags_incdec, (flags_type>>8) words long: only the
+		// addition, which is the fourth instruction from the end, is needed
+		const uint32_t len=(uint32_t)(flags_type>>8)*4;
+		*(uint32_t*)pos=*(uint32_t*)(pos+len-16) & ~0x00100000u;		// add/sub FC_RETOP, a1, #1
+		*(uint32_t*)(pos+4)=B_FWD(len-4-8);
+		return;
+	}
+	if (flags_type>>8) {
+		// SHLD/SHRD by a constant (DRC_INLINE_DSHIFT): the three words of the
+		// call become the two shifts
+		const uint32_t count=(uint32_t)(flags_type>>8);
+		if ((flags_type&0xff)==t_DSHLd) {
+			*(uint32_t*)pos=MOV_REG_LSL_IMM(FC_RETOP, HOST_a1, count);					// mov FC_RETOP, a1, lsl #count
+			*(uint32_t*)(pos+4)=ORR_REG_LSL_IMM(FC_RETOP, FC_RETOP, HOST_a2, 32-count) | 0x20u;	// orr FC_RETOP, FC_RETOP, a2, lsr #(32-count)
+		} else {
+			*(uint32_t*)pos=MOV_REG_LSR_IMM(FC_RETOP, HOST_a1, count);					// mov FC_RETOP, a1, lsr #count
+			*(uint32_t*)(pos+4)=ORR_REG_LSL_IMM(FC_RETOP, FC_RETOP, HOST_a2, 32-count);		// orr FC_RETOP, FC_RETOP, a2, lsl #(32-count)
+		}
+		*(uint32_t*)(pos+8)=NOP;
+		return;
+	}
+#endif
 	if (drc_inline_flags_sig!=0 && *(uint32_t*)pos==drc_inline_flags_sig) {
 		// an inline sequence (gen_inline_flags_dop): only the operation is
 		// needed, and not even that for CMP and TEST
@@ -1190,12 +1246,6 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 			*(uint32_t*)(pos+8)=back;					// mov FC_RETOP, temp1, lsr #shift
 			*(uint32_t*)(pos+12)=B_FWD(32-12-8);
 		}
-		return;
-	}
-	if (drc_inline_incdec_sig!=0 && *(uint32_t*)pos==drc_inline_incdec_sig) {
-		// gen_inline_flags_incdec: only the addition is needed
-		*(uint32_t*)pos=*(uint32_t*)(pos+36) & ~0x00100000u;		// add/sub FC_RETOP, a1, #1
-		*(uint32_t*)(pos+4)=B_FWD(52-4-8);
 		return;
 	}
 #ifdef DRC_FLAGS_INVALIDATION_DCODE

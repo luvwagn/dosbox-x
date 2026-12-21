@@ -221,6 +221,7 @@ restart_prefix:
 		case 0x0f:
 		{
 			Bitu dual_code=decode_fetchb();
+			drc_dual_code=dual_code;
 			switch (dual_code) {
 				case 0x00:
 					if ((reg_flags & FLAG_VM) || (!cpu.pmode)) goto illegalopcode;
@@ -690,6 +691,7 @@ restart_prefix:
 #endif
 			goto illegalopcode;
 		}
+		drc_track_flags(opcode);
 	}
 	// link to next block because the maximum number of opcodes has been reached
 	dyn_set_eip_end();
