@@ -734,6 +734,12 @@ restart_prefix:
 		case 0xaa:dyn_string(STR_STOSB);break;
 		case 0xab:dyn_string(decode.big_op ? STR_STOSD : STR_STOSW);break;
 
+		// cmpsb/w/d, scasb/w/d
+		case 0xa6:dyn_string_compare(true,0);break;
+		case 0xa7:dyn_string_compare(true,decode.big_op ? 2 : 1);break;
+		case 0xae:dyn_string_compare(false,0);break;
+		case 0xaf:dyn_string_compare(false,decode.big_op ? 2 : 1);break;
+
 		// lodsb/w/d
 		case 0xac:dyn_string(STR_LODSB);break;
 		case 0xad:dyn_string(decode.big_op ? STR_LODSD : STR_LODSW);break;

@@ -2289,6 +2289,69 @@ static uint32_t DRC_CALL_CONV dynrec_movsd_dword(uint32_t count,int32_t add_inde
 }
 
 
+// SCAS and CMPS, with or without REPE/REPNE. 'info': bits 0-1 the element
+// size (0, 1, 2 for 1, 2, 4 bytes), bit 2 32-bit index registers, bit 3 a REP
+// prefix, bit 4 that prefix is REPE. The functions do what the normal core's
+// DoString does: compare until the count is used up, the condition ends the
+// loop or the cycles are used up, then set the flags of the last comparison
+// and the registers. They return 1 when the instruction is to be run again
+// (out of cycles with work left). Nothing is changed before the last memory
+// access, so after a page fault the instruction simply starts again.
+static INLINE uint32_t drc_str_read(PhysPt address,unsigned int shift) {
+	if (shift==0) return mem_readb_inline(address);
+	if (shift==1) return mem_readw_inline(address);
+	return mem_readd_inline(address);
+}
+
+static INLINE uint32_t drc_scas_cmps(uint32_t info,bool cmps,PhysPt si_base,PhysPt di_base) {
+	const unsigned int shift=info&3u;
+	const uint32_t add_mask=(info&4u) ? 0xffffffffu : 0xffffu;
+	const bool rep=(info&8u)!=0;
+	const bool rep_zero=(info&16u)!=0;
+	const uint32_t add_index=(uint32_t)((int32_t)cpu.direction*(int32_t)(1u<<shift));
+	uint32_t si_index=reg_esi&add_mask;
+	uint32_t di_index=reg_edi&add_mask;
+	uint32_t count=rep ? (reg_ecx&add_mask) : 1u;
+	if (count==0) return 0;
+	Bits budget=CPU_Cycles;
+	if (budget<1) budget=1;
+	uint32_t val1=(shift==0) ? reg_al : ((shift==1) ? reg_ax : reg_eax);
+	uint32_t val2;
+	bool out_of_cycles=false;
+	for (;;) {
+		if (cmps) {
+			val1=drc_str_read(si_base+si_index,shift);
+			si_index=(si_index+add_index)&add_mask;
+		}
+		val2=drc_str_read(di_base+di_index,shift);
+		di_index=(di_index+add_index)&add_mask;
+		count--;
+		if (!rep || count==0) break;
+		if ((val1==val2)!=rep_zero) break;
+		if (--budget<=0) { out_of_cycles=true; break; }
+	}
+	if (out_of_cycles) CPU_Cycles=0;
+	if (shift==0) { lf_var1b=(uint8_t)val1; lf_var2b=(uint8_t)val2; lf_resb=(uint8_t)(val1-val2); lflags.type=t_CMPb; }
+	else if (shift==1) { lf_var1w=(uint16_t)val1; lf_var2w=(uint16_t)val2; lf_resw=(uint16_t)(val1-val2); lflags.type=t_CMPw; }
+	else { lf_var1d=val1; lf_var2d=val2; lf_resd=val1-val2; lflags.type=t_CMPd; }
+	if (cmps) reg_esi=(reg_esi&~add_mask)|si_index;
+	reg_edi=(reg_edi&~add_mask)|di_index;
+	if (rep) reg_ecx=(reg_ecx&~add_mask)|count;
+	return out_of_cycles ? 1u : 0u;
+}
+
+static uint32_t DRC_CALL_CONV dynrec_scas(uint32_t info,uint32_t unused,PhysPt di_base) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_scas(uint32_t info,uint32_t unused,PhysPt di_base) {
+	(void)unused;
+	return drc_scas_cmps(info,false,0,di_base);
+}
+
+static uint32_t DRC_CALL_CONV dynrec_cmps(uint32_t info,uint32_t unused,PhysPt si_base,PhysPt di_base) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_cmps(uint32_t info,uint32_t unused,PhysPt si_base,PhysPt di_base) {
+	(void)unused;
+	return drc_scas_cmps(info,true,si_base,di_base);
+}
+
 static uint16_t DRC_CALL_CONV dynrec_lodsb_word(uint16_t count,int16_t add_index,PhysPt si_base) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_lodsb_word(uint16_t count,int16_t add_index,PhysPt si_base) {
 	uint16_t count_left;

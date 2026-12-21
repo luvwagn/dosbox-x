@@ -1598,6 +1598,22 @@ static void dyn_interrupt(uint8_t num) {
 #endif
 
 
+// SCAS (cmps false) and CMPS, element size 1<<shift
+static void dyn_string_compare(bool cmps,Bitu shift) {
+	const Bitu info=shift | (decode.big_addr ? 4 : 0) | (decode.rep ? 8 : 0) | (decode.rep==REP_Z ? 16 : 0);
+	const uint8_t si_base_addr=decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS;
+	gen_mov_dword_to_reg_imm(FC_OP1,(uint32_t)info);
+	if (cmps) gen_call_function_mm(dynrec_cmps,(Bitu)DRCD_SEG_PHYS(si_base_addr),(Bitu)DRCD_SEG_PHYS(DRC_SEG_ES));
+	else gen_call_function_m(dynrec_scas,(Bitu)DRCD_SEG_PHYS(DRC_SEG_ES));
+	if (decode.rep) {
+		// out of cycles with work left: the instruction is run again later
+		save_info_dynrec[used_save_info_dynrec].branch_pos=gen_create_branch_long_nonzero(FC_RETOP,true);
+		save_info_dynrec[used_save_info_dynrec].eip_change=decode.op_start-decode.code_start;
+		save_info_dynrec[used_save_info_dynrec].type=string_break;
+		used_save_info_dynrec++;
+	}
+}
+
 static void dyn_string(StringOps op) {
 	if (decode.rep) MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
 	else gen_mov_dword_to_reg_imm(FC_OP1,1);
