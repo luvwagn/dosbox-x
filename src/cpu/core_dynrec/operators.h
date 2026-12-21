@@ -1246,7 +1246,30 @@ static void dyn_shift_byte_gencall(ShiftOps op) {
 	}
 }
 
-static void dyn_shift_word_gencall(ShiftOps op,bool dword) {
+// count: the shift count when it is a constant that is not 0, otherwise 0
+static void dyn_shift_word_gencall(ShiftOps op,bool dword,Bitu count=0) {
+#if defined(DRC_INLINE_LAZY_FLAGS) && defined(DRC_FLAGS_INVALIDATION)
+	if (dword && count) {
+		// SHL, SHR and SAR by a constant set all the flags: inline, with
+		// the host's flags for a jump or a carry that follows
+		Bitu type=0;
+		void *simple=NULL;
+		switch (op) {
+			case SHIFT_SHL: case SHIFT_SAL: type=t_SHLd; simple=(void*)(uintptr_t)dynrec_shl_dword_simple; break;
+			case SHIFT_SHR: type=t_SHRd; simple=(void*)(uintptr_t)dynrec_shr_dword_simple; break;
+			case SHIFT_SAR: type=t_SARd; simple=(void*)(uintptr_t)dynrec_sar_dword_simple; break;
+			default: break;
+		}
+		if (type && gen_inline_shift_ok(type,count)) {
+			InvalidateFlags(simple,type|(count<<8));
+			gen_inline_flags_shift(type,count);
+			drc_hf_mf=(int)mf_functions_num-1;
+			return;
+		}
+	}
+#else
+	(void)count;
+#endif
 	if (dword) {
 		switch (op) {
 			case SHIFT_ROL:

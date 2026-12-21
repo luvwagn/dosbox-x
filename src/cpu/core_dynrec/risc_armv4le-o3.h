@@ -1111,6 +1111,52 @@ static bool gen_inline_flags_dop(Bitu flags_type) {
 	return true;
 }
 
+// What the host's C flag says about the x86 carry flag after the inline
+// operation of lazy flags type t: DRC_IF_ADD when it is the carry (additions,
+// and shifts by a constant, where it is the last bit shifted out), DRC_IF_SUB
+// when it is "no borrow" (subtractions), DRC_IF_NONE when it says nothing.
+static int drc_hf_carry_kind(Bitu t) {
+	uint32_t shift;
+	bool discard;
+	const int hk=drc_inline_flags_kind(t,&shift,&discard);
+	if (hk==DRC_IF_ADD || t==t_ADCd || t==t_SHLd || t==t_SHRd || t==t_SARd) return DRC_IF_ADD;
+	if (hk==DRC_IF_SUB || t==t_SBBd) return DRC_IF_SUB;
+	return DRC_IF_NONE;
+}
+
+// 32-bit SHL, SHR or SAR of FC_OP1 by a constant count (1..31) into FC_RETOP
+// with its lazy flags (28 bytes); returns false and emits nothing when that
+// is not possible. The queued entry must carry the count above the type
+// (bits 8-12), which is how the sequence is recognised when it is cut down.
+//   str a1, lflags.var1; mov temp1, #count; strb temp1, lflags.var2
+//   movs a1, a1, lsl/lsr/asr #count; str a1, lflags.res; mov temp1, #type; str temp1, lflags.type
+static bool gen_inline_shift_ok(Bitu flags_type,Bitu count) {
+#if C_TARGETCPU == ARMV7LE
+	intptr_t off;
+	return (flags_type==t_SHLd || flags_type==t_SHRd || flags_type==t_SARd) &&
+		count>=1 && count<=31 && drc_inline_flags_offset(&off);
+#else
+	(void)flags_type; (void)count;
+	return false;
+#endif
+}
+
+static void gen_inline_flags_shift(Bitu flags_type,Bitu count) {
+	intptr_t off;
+	const uint32_t how=(flags_type==t_SHLd) ? 0u : (flags_type==t_SHRd) ? 0x20u : 0x40u;
+
+	drc_inline_flags_offset(&off);
+	cache_addd( STR_IMM(HOST_a1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1)) );      // str a1, [FC_REGS_ADDR, #lflags.var1]
+	cache_addd( MOV_IMM(temp1, count, 0) );      // mov temp1, #count
+	cache_addd( STRB_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,var2)) );      // strb temp1, [FC_REGS_ADDR, #lflags.var2]
+	cache_addd( MOV_REG_LSL_IMM(FC_RETOP, HOST_a1, count) | how | 0x00100000u );      // movs FC_RETOP, a1, <shift> #count
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );      // str FC_RETOP, [FC_REGS_ADDR, #lflags.res]
+	cache_addd( MOV_IMM(temp1, flags_type, 0) );      // mov temp1, #flags_type
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // str temp1, [FC_REGS_ADDR, #lflags.type]
+	drc_hf_pos=cache.pos;
+	drc_hf_type=flags_type;
+}
+
 // The x86 carry flag as 0 or 1 in temp1, worked out at translation time from
 // what is known: the host's flags when they are still those of the last inline
 // operation, otherwise the lazy flags type known_type. Uses a3. Returns false
@@ -1123,9 +1169,7 @@ static bool gen_known_carry_to_temp1(Bitu known_type) {
 
 	if (!drc_lflags_offset(&off)) return false;
 	if (drc_hf_pos==cache.pos) {
-		int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
-		if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
-		if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+		const int hk=drc_hf_carry_kind(drc_hf_type);
 		if (hk==DRC_IF_ADD || hk==DRC_IF_SUB) {
 			// after an addition the host's C is the carry, after a subtraction "no borrow"
 			cache_addd( MOV_IMM(temp1, 0, 0) );      // mov temp1, #0
@@ -1167,9 +1211,9 @@ static bool drc_hf_has_carry(void) {
 	uint32_t shift;
 	bool discard;
 	intptr_t off;
+	(void)shift; (void)discard;
 	if (drc_hf_pos!=cache.pos || !drc_inline_flags_offset(&off)) return false;
-	const int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
-	return hk==DRC_IF_ADD || hk==DRC_IF_SUB || drc_hf_type==t_ADCd || drc_hf_type==t_SBBd;
+	return drc_hf_carry_kind(drc_hf_type)!=DRC_IF_NONE;
 }
 
 // 32-bit ADC or SBB of FC_OP1 and FC_OP2 into FC_RETOP with its lazy flags,
@@ -1229,10 +1273,7 @@ template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const 
 	const int kind=drc_inline_flags_kind(known_type,&shift,&discard);
 	int hk=DRC_IF_NONE;
 	if (drc_hf_pos==cache.pos) {
-		uint32_t hshift;
-		hk=drc_inline_flags_kind(drc_hf_type,&hshift,&discard);
-		if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
-		if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+		hk=drc_hf_carry_kind(drc_hf_type);
 	}
 	if (known_type>=t_INCb && known_type<=t_DECd) {
 		// CF is in the flags register
@@ -1302,9 +1343,17 @@ static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
 	bool discard;
 
 	if (drc_hf_pos!=cache.pos) return 0;
+	// a shift by a constant: N, Z and the carry (the last bit shifted out)
+	static const int8_t after_shift[16]={-1,-1, 2, 3, 0, 1,-1,-1, 4, 5,-1,-1,-1,-1,-1,-1};
 	int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
 	if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
 	if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+	if (drc_hf_type==t_SHLd || drc_hf_type==t_SHRd || drc_hf_type==t_SARd) {
+		cond=after_shift[x86cond&15];
+		if (cond<0) return 0;
+		cache_addd( ((uint32_t)cond << 28) | 0x0a000000u );      // b<cond> taken
+		return (DRC_PTR_SIZE_IM)cache.pos-4;
+	}
 	switch (hk) {
 		case DRC_IF_ADD: cond=after_add[x86cond&15]; break;
 		case DRC_IF_SUB: cond=after_sub[x86cond&15]; break;
@@ -1326,6 +1375,12 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 	const uint32_t s_bit=(flags_type & DRC_FT_KEEP_S) ? 0u : 0x00100000u;	// cleared from the operation unless kept
 	flags_type&=~(Bitu)DRC_FT_KEEP_S;
 #if C_TARGETCPU == ARMV7LE
+	if ((flags_type>>8) && ((flags_type&0xff)==t_SHLd || (flags_type&0xff)==t_SHRd || (flags_type&0xff)==t_SARd)) {
+		// gen_inline_flags_shift: only the shift is needed
+		*(uint32_t*)pos=*(uint32_t*)(pos+12) & ~s_bit;			// mov FC_RETOP, a1, <shift> #count
+		*(uint32_t*)(pos+4)=B_FWD(28-4-8);
+		return;
+	}
 	if ((flags_type>>8) && ((flags_type&0xff)==t_ADCd || (flags_type&0xff)==t_SBBd)) {
 		// gen_inline_flags_adc: bits 8-15 its length in words, bits 16-23 the
 		// offset in words of the part that becomes the operation alone
@@ -1342,7 +1397,7 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 		*(uint32_t*)(pos+4)=B_FWD(len-4-8);
 		return;
 	}
-	if (flags_type>>8) {
+	if ((flags_type>>8) && ((flags_type&0xff)==t_DSHLd || (flags_type&0xff)==t_DSHRd)) {
 		// SHLD/SHRD by a constant (DRC_INLINE_DSHIFT): the three words of the
 		// call become the two shifts
 		const uint32_t count=(uint32_t)(flags_type>>8);
