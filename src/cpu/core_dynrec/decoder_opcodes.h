@@ -1349,9 +1349,12 @@ static void dyn_cwd(void) {
 }
 
 static void dyn_sahf(void) {
+	// SAHF keeps the overflow flag, which dynrec_sahf takes from the lazy
+	// flags: the instructions before it must not lose theirs. (This used to
+	// call InvalidateFlags(), which says the opposite.)
+	AcquireFlags(FLAG_OF);
 	MOV_REG_WORD16_TO_HOST_REG(FC_OP1,DRC_REG_EAX);
 	gen_call_function_raw(dynrec_sahf);
-	InvalidateFlags();
 }
 
 

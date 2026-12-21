@@ -641,15 +641,10 @@ static void cache_ensure_allocation(void) {
 
 static void cache_reset(void) {
 	if (cache_initialized) {
-		for (;;) {
-			if (cache.used_pages) {
-				CodePageHandlerDynRec * cpage=cache.used_pages;
-				CodePageHandlerDynRec * npage=cache.used_pages->next;
-				cpage->ClearRelease();
-				delete cpage;
-				cache.used_pages=npage;
-			} else break;
-		}
+		// the pages in use go back to the free ones (ClearRelease puts them
+		// there). They used to be deleted here and a whole new set made
+		// below, which lost the free ones at every reset.
+		while (cache.used_pages) cache.used_pages->ClearRelease();
 
 		if (cache_blocks == NULL) {
 			cache_blocks=(CacheBlockDynRec*)malloc(CACHE_BLOCKS*sizeof(CacheBlockDynRec));
@@ -687,14 +682,15 @@ static void cache_reset(void) {
 #if defined(C_AAR)
 		aarpc_code_sync(cache_rwtox(cache_code_link_blocks),PAGESIZE_TEMP);
 #endif
-		cache.free_pages=nullptr;
 		cache.last_page=nullptr;
 		cache.used_pages=nullptr;
-		/* Setup the code pages */
-		for (Bitu i=0;i<CACHE_PAGES;i++) {
-			CodePageHandlerDynRec * newpage=new CodePageHandlerDynRec();
-			newpage->next=cache.free_pages;
-			cache.free_pages=newpage;
+		/* Setup the code pages (the first time) */
+		if (cache.free_pages==nullptr) {
+			for (Bitu i=0;i<CACHE_PAGES;i++) {
+				CodePageHandlerDynRec * newpage=new CodePageHandlerDynRec();
+				newpage->next=cache.free_pages;
+				cache.free_pages=newpage;
+			}
 		}
 
 		cache_remap_rx();
