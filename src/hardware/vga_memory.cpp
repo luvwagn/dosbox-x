@@ -665,6 +665,22 @@ public:
 	void writed(PhysPt addr,uint32_t val) override {
 		VGAMEM_USEC_write_delay(); do_write<uint32_t>(addr,val);
 	}
+	/* The recompiling cores write through the *_checked functions. The base
+	 * class forwards them to the functions above with a second virtual call;
+	 * for a 256-colour unchained mode game that draws straight to video
+	 * memory that is one call per pixel, so do the work here. */
+	bool writeb_checked(PhysPt addr, uint8_t val) override {
+		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
+		do_write<uint8_t>(addr,val); return false;
+	}
+	bool writew_checked(PhysPt addr,uint16_t val) override {
+		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
+		do_write<uint16_t>(addr,val); return false;
+	}
+	bool writed_checked(PhysPt addr,uint32_t val) override {
+		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
+		do_write<uint32_t>(addr,val); return false;
+	}
 };
 
 #include <stdio.h>
