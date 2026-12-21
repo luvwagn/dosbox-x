@@ -487,9 +487,16 @@ static void dyn_reduce_cycles(void) {
 }
 
 
+// Page faults in helper functions (core_dynrec.cpp): the marker stored before
+// a call to a function that may touch guest memory.
+static Bitu drc_marker_str=0;	// DRC_MARK_STR_* for the call that follows
+static Bitu drc_eip_state=0;	// where the generated code has put reg_eip in this instruction (DRC_MARK_EIP_*)
+static bool drc_call_is_pure(void *func);	// decoder.h
+
 // set reg to the start of the next instruction
 // set reg_eip to the start of the current instruction
 static INLINE void dyn_set_eip_last_end(HostReg reg) {
+	drc_eip_state=DRC_MARK_EIP_HERE;
 	gen_mov_word_to_reg(reg,&reg_eip,true);
 	gen_add_imm(reg,(uint32_t)(decode.code-decode.code_start));
 	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,decode.big_op);
@@ -497,11 +504,13 @@ static INLINE void dyn_set_eip_last_end(HostReg reg) {
 
 // set reg_eip to the start of the current instruction
 static INLINE void dyn_set_eip_last(void) {
+	drc_eip_state=DRC_MARK_EIP_HERE;
 	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,cpu.code.big);
 }
 
 // set reg_eip to the start of the next instruction
 static INLINE void dyn_set_eip_end(void) {
+	drc_eip_state=DRC_MARK_EIP_END;
 	gen_add_direct_word(&reg_eip,decode.code-decode.code_start,cpu.code.big);
 }
 
@@ -1522,3 +1531,26 @@ static void AcquireFlags(Bitu flags_mask) {
 	drc_hf_mf=-1;
 #endif
 }
+
+#ifdef DRC_FAULT_MARKERS
+// Before a call to func: when func may touch guest memory, stores the marker
+// and func itself for drc_call_thunk and returns true (the call is then made
+// to the thunk).
+static bool drc_emit_call_marker(void *func) {
+	const Bitu str=drc_marker_str;
+	drc_marker_str=0;
+	if (!drc_nonrecursive_fault) return false;
+#ifdef DRC_FLAGS_INVALIDATION
+	// a flag operation that may be replaced: the queued position is this call's
+	if (mf_functions_num && mf_functions[mf_functions_num-1].pos==cache.pos) return false;
+#endif
+	if (drc_call_is_pure(func)) return false;
+	uint32_t marker;
+	if (drc_eip_state==DRC_MARK_EIP_END) marker=DRC_MARK_EIP_END|(uint32_t)((decode.code-decode.op_start)&0xffff);
+	else if (drc_eip_state==DRC_MARK_EIP_HERE) marker=DRC_MARK_EIP_HERE;
+	else marker=(uint32_t)((decode.op_start-decode.code_start)&0xffff);
+	gen_store_marker(marker|(uint32_t)str,&core_dynrec.fault_marker);
+	gen_store_marker((uint32_t)(uintptr_t)func,&core_dynrec.call_target);
+	return true;
+}
+#endif

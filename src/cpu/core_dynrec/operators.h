@@ -1968,6 +1968,7 @@ static uint16_t DRC_CALL_CONV dynrec_movsb_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_di,mem_readb_inline(si_base+reg_si));
 		reg_si+=add_index;
 		reg_di+=add_index;
@@ -1986,6 +1987,7 @@ static uint32_t DRC_CALL_CONV dynrec_movsb_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_edi,mem_readb_inline(si_base+reg_esi));
 		reg_esi+=add_index;
 		reg_edi+=add_index;
@@ -2005,6 +2007,7 @@ static uint16_t DRC_CALL_CONV dynrec_movsw_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_di,mem_readw_inline(si_base+reg_si));
 		reg_si+=add_index;
 		reg_di+=add_index;
@@ -2024,6 +2027,7 @@ static uint32_t DRC_CALL_CONV dynrec_movsw_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_edi,mem_readw_inline(si_base+reg_esi));
 		reg_esi+=add_index;
 		reg_edi+=add_index;
@@ -2043,6 +2047,7 @@ static uint16_t DRC_CALL_CONV dynrec_movsd_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_di,mem_readd_inline(si_base+reg_si));
 		reg_si+=add_index;
 		reg_di+=add_index;
@@ -2062,6 +2067,7 @@ static uint32_t DRC_CALL_CONV dynrec_movsd_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_edi,mem_readd_inline(si_base+reg_esi));
 		reg_esi+=add_index;
 		reg_edi+=add_index;
@@ -2081,6 +2087,7 @@ static uint16_t DRC_CALL_CONV dynrec_lodsb_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_al=mem_readb_inline(si_base+reg_si);
 		reg_si+=add_index;
 	}
@@ -2098,6 +2105,7 @@ static uint32_t DRC_CALL_CONV dynrec_lodsb_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_al=mem_readb_inline(si_base+reg_esi);
 		reg_esi+=add_index;
 	}
@@ -2116,6 +2124,7 @@ static uint16_t DRC_CALL_CONV dynrec_lodsw_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_ax=mem_readw_inline(si_base+reg_si);
 		reg_si+=add_index;
 	}
@@ -2134,6 +2143,7 @@ static uint32_t DRC_CALL_CONV dynrec_lodsw_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_ax=mem_readw_inline(si_base+reg_esi);
 		reg_esi+=add_index;
 	}
@@ -2152,6 +2162,7 @@ static uint16_t DRC_CALL_CONV dynrec_lodsd_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_eax=mem_readd_inline(si_base+reg_si);
 		reg_si+=add_index;
 	}
@@ -2170,6 +2181,7 @@ static uint32_t DRC_CALL_CONV dynrec_lodsd_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		reg_eax=mem_readd_inline(si_base+reg_esi);
 		reg_esi+=add_index;
 	}
@@ -2188,6 +2200,7 @@ static uint16_t DRC_CALL_CONV dynrec_stosb_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_di,reg_al);
 		reg_di+=add_index;
 	}
@@ -2205,6 +2218,7 @@ static uint32_t DRC_CALL_CONV dynrec_stosb_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_edi,reg_al);
 		reg_edi+=add_index;
 	}
@@ -2223,6 +2237,7 @@ static uint16_t DRC_CALL_CONV dynrec_stosw_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_di,reg_ax);
 		reg_di+=add_index;
 	}
@@ -2241,6 +2256,7 @@ static uint32_t DRC_CALL_CONV dynrec_stosw_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=1;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_edi,reg_ax);
 		reg_edi+=add_index;
 	}
@@ -2259,6 +2275,7 @@ static uint16_t DRC_CALL_CONV dynrec_stosd_word(uint16_t count,int16_t add_index
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_di,reg_eax);
 		reg_di+=add_index;
 	}
@@ -2277,6 +2294,7 @@ static uint32_t DRC_CALL_CONV dynrec_stosd_dword(uint32_t count,int32_t add_inde
 	}
 	add_index<<=2;
 	for (;count>0;count--) {
+		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_edi,reg_eax);
 		reg_edi+=add_index;
 	}

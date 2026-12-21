@@ -137,8 +137,84 @@ static struct {
 	Bitu callback;				// the occurred callback
 	Bitu readdata;				// spare space used when reading from memory
 	uint32_t protected_regs[8];	// space to save/restore register values
+	uint32_t fault_marker;		// the instruction a called function belongs to (drc_emit_call_marker)
+	uintptr_t call_target;		// the function drc_call_thunk is to call
 } core_dynrec;
 
+// Page faults in helper functions, without recursion. Generated code calls C
+// functions for the instructions it does not do inline, and some of those
+// read or write guest memory with the functions that do not report a fault
+// to their caller (string instructions, PUSHA/POPA, FPU operands, far calls
+// ...). A page fault in there used to be handled "recursively": the guest's
+// handler ran in a nested main loop until it returned to the faulting
+// instruction, and then the function carried on. An operating system's
+// handler often does not return there (it switches tasks, or ends the
+// program), and the nesting never unwinds.
+//
+// Instead the fault is now thrown as a GuestPageFaultException, as it is for
+// the normal core, so the functions that undo what they had done so far
+// (cpu.cpp) do so here too. An exception cannot unwind through generated
+// code, so such functions are called through drc_call_thunk, which catches it
+// and longjmp()s to CPU_Core_Dynrec_Run. There reg_eip is put back to the
+// instruction that made the call, which the generated code noted in
+// core_dynrec.fault_marker, and the fault is raised as for any other
+// instruction, to be executed again once the guest has dealt with it.
+// [cpu] dynrec nonrecursive page fault=false gives the old way.
+#include <setjmp.h>
+static jmp_buf *drc_fault_jmp=NULL;	// set while generated code of the innermost dispatcher runs
+static bool drc_in_thunk=false;		// in a function called through drc_call_thunk
+bool drc_nonrecursive_fault=true;
+uint32_t drc_str_remaining=0;		// repeat count left in a string instruction (operators.h)
+
+// marker: bits 0-15 offset of the instruction from the block's first, bits
+// 16-17 a repeated string instruction (1: count in CX, 2: in ECX), bits 30-31
+// where reg_eip is (0: at the block's first instruction, 1: at this
+// instruction, 2: behind it, by bits 0-15)
+#define DRC_MARK_STR_CX		0x00010000u
+#define DRC_MARK_STR_ECX	0x00020000u
+#define DRC_MARK_EIP_HERE	0x40000000u
+#define DRC_MARK_EIP_END	0x80000000u
+
+// a page fault now would be in a function that drc_call_thunk called
+bool DRC_FaultCanThrow(void) {
+	return drc_in_thunk && drc_fault_jmp!=NULL;
+}
+
+// Calls core_dynrec.call_target with up to four register arguments and hands
+// back what it returns in the first return register (the functions called
+// from generated code take and return nothing else).
+static uintptr_t drc_call_thunk(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d) {
+	typedef uintptr_t (*target_t)(uintptr_t,uintptr_t,uintptr_t,uintptr_t);
+	try {
+		drc_in_thunk=true;
+		const uintptr_t ret=((target_t)core_dynrec.call_target)(a,b,c,d);
+		drc_in_thunk=false;
+		return ret;
+	}
+	catch (const GuestPageFaultException &pf) {
+		jmp_buf * const to=drc_fault_jmp;
+		drc_in_thunk=false;
+		drc_fault_jmp=NULL;
+		paging.cr2=pf.lin_addr;
+		cpu.exception.which=EXCEPTION_PF;
+		cpu.exception.error=pf.faultcode;
+		longjmp(*to,1);
+	}
+}
+
+// around a nested main loop: a fault in there is not one of the generated code's
+struct DrcFaultState { void *jmp; bool in_thunk; };
+DrcFaultState DRC_FaultSuspend(void) {
+	const DrcFaultState was={ (void*)drc_fault_jmp, drc_in_thunk };
+	drc_fault_jmp=NULL;
+	drc_in_thunk=false;
+	return was;
+}
+
+void DRC_FaultResume(DrcFaultState was) {
+	drc_fault_jmp=(jmp_buf*)was.jmp;
+	drc_in_thunk=was.in_thunk;
+}
 
 // Targets of near returns: the blocks that the dispatcher last ran at 1024
 // linear addresses. A RET in generated code looks its target up here and
@@ -263,7 +339,34 @@ extern int dynamic_core_cache_block_size;
 
 static bool paging_warning = true;
 
+static Bits CPU_Core_Dynrec_Run_Inner(jmp_buf *fault_jmp);
+
 Bits CPU_Core_Dynrec_Run(void) {
+	jmp_buf fault_jmp;
+	jmp_buf * const outer=drc_fault_jmp;
+
+	if (setjmp(fault_jmp)) {
+		// a function called from generated code took a page fault (drc_call_thunk)
+		const uint32_t marker=core_dynrec.fault_marker;
+		drc_fault_jmp=outer;
+		if (marker & DRC_MARK_EIP_END) reg_eip-=(marker&0xffffu);
+		else if (!(marker & DRC_MARK_EIP_HERE)) reg_eip+=(marker&0xffffu);
+		if (!cpu.code.big) reg_eip&=0xffffu;
+		if (marker & DRC_MARK_STR_CX) reg_cx=(uint16_t)drc_str_remaining;
+		else if (marker & DRC_MARK_STR_ECX) reg_ecx=drc_str_remaining;
+		// as for a page fault in the normal core (Normal_Loop): the guest is
+		// about to change its page tables
+		PAGING_ClearTLB();
+		FillFlags();
+		dosbox_allow_nonrecursive_page_fault=false;
+		CPU_Exception(cpu.exception.which,cpu.exception.error);
+	}
+	const Bits ret=CPU_Core_Dynrec_Run_Inner(&fault_jmp);
+	drc_fault_jmp=outer;
+	return ret;
+}
+
+static Bits CPU_Core_Dynrec_Run_Inner(jmp_buf *fault_jmp) {
     if (CPU_Cycles <= 0)
 	    return CBRET_NONE;
 
@@ -385,7 +488,9 @@ run_block:
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
+		drc_fault_jmp=fault_jmp;
 		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.xstart);
+		drc_fault_jmp=NULL;
 
         if (sizeof(CPU_Cycles) > 4) {
             // HACK: All dynrec cores for each processor assume CPU_Cycles is 32-bit wide.
@@ -516,6 +621,7 @@ void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
 		if (section != NULL) drc_inline_lazy_flags = section->Get_bool("dynrec inline flags");
 #endif
 		if (section != NULL) drc_indirect_cache = section->Get_bool("dynrec return cache");
+		if (section != NULL) drc_nonrecursive_fault = section->Get_bool("dynrec nonrecursive page fault");
 	}
 	// Initialize code cache and dynamic blocks
 	cache_init(enable_cache);

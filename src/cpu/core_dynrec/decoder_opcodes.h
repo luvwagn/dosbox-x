@@ -1383,6 +1383,8 @@ static void dyn_string(StringOps op) {
 	else gen_mov_dword_to_reg_imm(FC_OP1,1);
 	gen_mov_word_to_reg(FC_OP2,&cpu.direction,true);
 	uint8_t di_base_addr=decode.seg_prefix_used ? decode.seg_prefix : DRC_SEG_DS;
+	// a page fault in the function leaves the count in (E)CX as far as it got
+	if (decode.rep) drc_marker_str=decode.big_addr ? DRC_MARK_STR_ECX : DRC_MARK_STR_CX;
 	switch (op) {
 		case STR_MOVSB:
 			if (decode.big_addr) gen_call_function_mm(dynrec_movsb_dword,(Bitu)DRCD_SEG_PHYS(di_base_addr),(Bitu)DRCD_SEG_PHYS(DRC_SEG_ES));
@@ -1529,25 +1531,57 @@ static void dyn_leave(void) {
 
 
 static void dynrec_pusha_word(void) {
-	uint16_t old_sp=reg_sp;
-	CPU_Push16(reg_ax);CPU_Push16(reg_cx);CPU_Push16(reg_dx);CPU_Push16(reg_bx);
-	CPU_Push16(old_sp);CPU_Push16(reg_bp);CPU_Push16(reg_si);CPU_Push16(reg_di);
+	// a page fault part of the way through must leave ESP where it was
+	const uint32_t old_esp = reg_esp;
+	try {
+		uint16_t old_sp=reg_sp;
+		CPU_Push16(reg_ax);CPU_Push16(reg_cx);CPU_Push16(reg_dx);CPU_Push16(reg_bx);
+		CPU_Push16(old_sp);CPU_Push16(reg_bp);CPU_Push16(reg_si);CPU_Push16(reg_di);
+	}
+	catch (const GuestPageFaultException &) {
+		reg_esp = old_esp;
+		throw;
+	}
 }
 
 static void dynrec_pusha_dword(void) {
-	uint32_t tmpesp = reg_esp;
-	CPU_Push32(reg_eax);CPU_Push32(reg_ecx);CPU_Push32(reg_edx);CPU_Push32(reg_ebx);
-	CPU_Push32(tmpesp);CPU_Push32(reg_ebp);CPU_Push32(reg_esi);CPU_Push32(reg_edi);
+	// a page fault part of the way through must leave ESP where it was
+	const uint32_t old_esp = reg_esp;
+	try {
+		uint32_t tmpesp = reg_esp;
+		CPU_Push32(reg_eax);CPU_Push32(reg_ecx);CPU_Push32(reg_edx);CPU_Push32(reg_ebx);
+		CPU_Push32(tmpesp);CPU_Push32(reg_ebp);CPU_Push32(reg_esi);CPU_Push32(reg_edi);
+	}
+	catch (const GuestPageFaultException &) {
+		reg_esp = old_esp;
+		throw;
+	}
 }
 
 static void dynrec_popa_word(void) {
-	reg_di=CPU_Pop16();reg_si=CPU_Pop16();
-	reg_bp=CPU_Pop16();CPU_Pop16();		//Don't save SP
-	reg_bx=CPU_Pop16();reg_dx=CPU_Pop16();
-	reg_cx=CPU_Pop16();reg_ax=CPU_Pop16();
+	// a page fault part of the way through must leave ESP where it was
+	const uint32_t old_esp = reg_esp;
+	try {
+		reg_di=CPU_Pop16();reg_si=CPU_Pop16();
+		reg_bp=CPU_Pop16();CPU_Pop16();		//Don't save SP
+		reg_bx=CPU_Pop16();reg_dx=CPU_Pop16();
+		reg_cx=CPU_Pop16();reg_ax=CPU_Pop16();
+	}
+	catch (const GuestPageFaultException &) {
+		reg_esp = old_esp;
+		throw;
+	}
 }
 
 static void dynrec_popa_dword(void) {
-	reg_edi=CPU_Pop32();reg_esi=CPU_Pop32();reg_ebp=CPU_Pop32();CPU_Pop32();	//Don't save ESP
-	reg_ebx=CPU_Pop32();reg_edx=CPU_Pop32();reg_ecx=CPU_Pop32();reg_eax=CPU_Pop32();
+	// a page fault part of the way through must leave ESP where it was
+	const uint32_t old_esp = reg_esp;
+	try {
+		reg_edi=CPU_Pop32();reg_esi=CPU_Pop32();reg_ebp=CPU_Pop32();CPU_Pop32();	//Don't save ESP
+		reg_ebx=CPU_Pop32();reg_edx=CPU_Pop32();reg_ecx=CPU_Pop32();reg_eax=CPU_Pop32();
+	}
+	catch (const GuestPageFaultException &) {
+		reg_esp = old_esp;
+		throw;
+	}
 }

@@ -286,6 +286,10 @@ void PAGING_PageFault(PhysPt lin_addr,Bitu page_addr,Bitu faultcode) {
 //	LOG_MSG("SS:%04x SP:%08X",SegValue(ss),reg_esp);
 }
 
+#if (C_DYNREC)
+bool DRC_FaultCanThrow(void);	// core_dynrec.cpp
+#endif
+
 // PAGING_NewPageFault
 // lin_addr, page_addr: the linear and page address the fault happened at
 // prepare_only: true in case the calling core handles the fault, else the PageFaultCore does
@@ -299,7 +303,12 @@ static void PAGING_NewPageFault(PhysPt lin_addr, Bitu page_addr, bool prepare_on
 	if (prepare_only) {
 		cpu.exception.which = EXCEPTION_PF;
 		cpu.exception.error = faultcode;
-	} else if (dosbox_allow_nonrecursive_page_fault) {
+	} else if (dosbox_allow_nonrecursive_page_fault
+#if (C_DYNREC)
+		/* or in a function the recompiler's generated code called (core_dynrec.cpp) */
+		|| DRC_FaultCanThrow()
+#endif
+		) {
 		throw GuestPageFaultException(lin_addr,page_addr,faultcode);
 	} else {
 		// Save the state of the cpu cores

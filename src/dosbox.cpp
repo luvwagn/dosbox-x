@@ -771,6 +771,12 @@ void DOSBOX_SetNormalLoop() {
 volatile int runmachine_recursion = 0;
 #endif
 
+#if (C_DYNREC)
+struct DrcFaultState { void *jmp; bool in_thunk; };	/* core_dynrec.cpp */
+DrcFaultState DRC_FaultSuspend(void);
+void DRC_FaultResume(DrcFaultState was);
+#endif
+
 void DOSBOX_RunMachine(void){
     Bitu ret;
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
@@ -785,9 +791,18 @@ void DOSBOX_RunMachine(void){
         LOG_MSG("RunMachine recursion");
 #endif
 
+#if (C_DYNREC)
+    /* a page fault in this nested loop is not one of the recompiler's generated code */
+    const DrcFaultState drc_fault_was = DRC_FaultSuspend();
+#endif
+
     do {
         ret=(*loop)();
     } while (!ret);
+
+#if (C_DYNREC)
+    DRC_FaultResume(drc_fault_was);
+#endif
 
 #ifdef DEBUG_RECURSION
     if (--runmachine_recursion < 0)
@@ -3148,6 +3163,11 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool = secprop->Add_bool("dynrec return cache",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a near RET finds the block to continue with in a small table\n"
                     "and jumps to it, instead of returning to the dispatcher. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("dynrec nonrecursive page fault",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (dynamic_rec, ARM hosts): a page fault in a function called from generated code\n"
+                    "(string instructions, PUSHA, FPU operands, far calls ...) is raised for the instruction, which is\n"
+                    "executed again afterwards, instead of running the guest's handler in a nested loop. Operating\n"
+                    "systems whose handler does not return to the instruction need this.");
 #ifdef C_AAR
     Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"

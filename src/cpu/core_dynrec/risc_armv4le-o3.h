@@ -798,16 +798,37 @@ static INLINE void gen_lea(HostReg dest_reg,Bitu scale,Bits imm) {
 }
 
 // generate a call to a parameterless function
+// Page faults in functions called from generated code (see "Page faults in
+// helper functions" in decoder_basic.h): before a call to a function that
+// may touch guest memory, the generated code stores which instruction it
+// belongs to.
+#define DRC_FAULT_MARKERS 1
+static bool drc_emit_call_marker(void *func);	// decoder_basic.h
+static bool drc_marker_done=false;		// the marker for the next call is out already ...
+static bool drc_marker_thunk=false;		// ... and the call goes through drc_call_thunk
+
+// *dest = value (a dword), through temp2 and possibly temp1
+static void gen_store_marker(uint32_t value,void *dest) {
+	gen_mov_dword_to_reg_imm(temp2,value);
+	if (!gen_mov_memval_from_reg(temp2,dest,4)) {
+		gen_mov_dword_to_reg_imm(temp1,(uint32_t)dest);
+		cache_addd( STR_IMM(temp2, temp1, 0) );      // str temp2, [temp1]
+	}
+}
+
 template <typename T> static void INLINE gen_call_function_raw(const T func) {
+	const bool thunk=drc_marker_done ? drc_marker_thunk : drc_emit_call_marker((void*)(uintptr_t)func);
+	const uint32_t target=thunk ? (uint32_t)(uintptr_t)drc_call_thunk : (uint32_t)func;
+	drc_marker_done=false;
 #if C_TARGETCPU == ARMV7LE
-	cache_addd( MOVW(temp1, ((uint32_t)func) & 0xffff) );      // movw temp1, #(func & 0xffff)
-	cache_addd( MOVT(temp1, ((uint32_t)func) >> 16) );      // movt temp1, #(func >> 16)
+	cache_addd( MOVW(temp1, target & 0xffff) );      // movw temp1, #(target & 0xffff)
+	cache_addd( MOVT(temp1, target >> 16) );      // movt temp1, #(target >> 16)
 	cache_addd( BLX_REG(temp1) );      // blx temp1
 #else
 	cache_addd( LDR_IMM(temp1, HOST_pc, 4) );      // ldr temp1, [pc, #4]
 	cache_addd( ADD_IMM(HOST_lr, HOST_pc, 4, 0) );      // add lr, pc, #4
 	cache_addd( BX(temp1) );      // bx temp1
-	cache_addd((uint32_t)func);      // .int func
+	cache_addd(target);      // .int target
 #endif
 }
 
@@ -815,6 +836,8 @@ template <typename T> static void INLINE gen_call_function_raw(const T func) {
 // note: the parameters are loaded in the architecture specific way
 // using the gen_load_param_ functions below
 template <typename T> static uint32_t INLINE gen_call_function_setup(const T func,Bitu paramcount,bool fastcall=false) {
+	drc_marker_thunk=drc_emit_call_marker((void*)(uintptr_t)func);	// before the position of the call is taken
+	drc_marker_done=true;
 	uint32_t proc_addr = (uint32_t)cache.pos;
 	gen_call_function_raw(func);
 	return proc_addr;
