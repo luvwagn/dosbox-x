@@ -1,4 +1,5 @@
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#include <stdint.h>
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 #include <thread>
 #endif
 #include "../serialport/libserial.h"
@@ -23,7 +24,7 @@
 			void resetBuffer();
 			void writeBuffer();
 
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 			std::thread thread;
 			bool stopOPL3DuoThread = false;
 #endif
