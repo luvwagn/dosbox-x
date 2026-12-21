@@ -201,7 +201,40 @@ void VFILE_Shutdown(void) {
     vfpos=1;
 }
 
+std::string GetDOSBoxXPath(bool withexe);
+
+/* A build may keep a blob's bytes in a file of the same name in the "builtin"
+ * directory beside the executable, and leave data NULL (DOSBox-X for AAR does,
+ * to keep its image small). The file is read when the blob is registered, so
+ * drive Z: is the same either way; a missing file leaves it off Z:. */
+static uint8_t *VFILE_ReadBuiltinFile(const char *name, uint32_t *size) {
+	std::string path = GetDOSBoxXPath(false) + "builtin" + CROSS_FILESPLIT + name;
+	FILE *f = fopen(path.c_str(), "rb");
+	uint8_t *data = NULL;
+	long n;
+	if (f == NULL) {
+		LOG_MSG("Built-in file %s not found", path.c_str());
+		return NULL;
+	}
+	if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0) {
+		data = (uint8_t*)malloc((size_t)n);
+		if (data != NULL && fread(data, 1, (size_t)n, f) != (size_t)n) {
+			free(data);
+			data = NULL;
+		}
+		if (data != NULL) *size = (uint32_t)n;
+	}
+	fclose(f);
+	return data;
+}
+
 void VFILE_RegisterBuiltinFileBlob(const struct BuiltinFileBlob &b, const char *dir) {
+	if (b.data == NULL) {
+		uint32_t size = 0;
+		uint8_t *data = VFILE_ReadBuiltinFile(b.recommended_file_name, &size);
+		if (data != NULL) VFILE_Register(b.recommended_file_name, data, size, dir);
+		return;
+	}
 	VFILE_Register(b.recommended_file_name, (uint8_t*)b.data, (uint32_t)b.length, dir);
 }
 
