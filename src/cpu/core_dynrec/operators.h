@@ -1957,6 +1957,76 @@ static void DRC_CALL_CONV dynrec_std(void) {
 }
 
 
+// REP MOVS and REP STOS going up through memory: the elements up to the end
+// of the page are done in one go when the page is mapped straight to host
+// memory (the same test the one-element path makes for each element). The
+// functions return how many elements they did; 0 leaves the next element to
+// the ordinary path. A page without host memory is asked about three times:
+// under paging the first accesses to a page go through handlers that then
+// map it, but a string in the VGA's memory, say, is not to ask for each
+// element.
+struct DrcStrFast {
+	uint32_t page;			// the target page that had no host memory
+	unsigned int misses;	// how often in a row
+};
+
+static INLINE bool drc_str_ask(const DrcStrFast &fast,PhysPt dst) {
+	return fast.page!=(dst>>12) || fast.misses<3;
+}
+
+static INLINE void drc_str_miss(DrcStrFast &fast,PhysPt dst) {
+	if (fast.page==(dst>>12)) fast.misses++;
+	else { fast.page=dst>>12; fast.misses=1; }
+}
+
+static INLINE uint32_t drc_str_room(PhysPt lin,uint32_t count,unsigned int shift) {
+	const uint32_t room=(4096u-(lin&4095u))>>shift;
+	return count<room ? count : room;
+}
+
+// 16-bit index registers wrap at 64K: no further than that in one go
+static INLINE uint32_t drc_str_room16(uint16_t index,uint32_t count,unsigned int shift) {
+	const uint32_t room=(0x10000u-index)>>shift;
+	return count<room ? count : room;
+}
+
+static uint32_t drc_movs_run(PhysPt src,PhysPt dst,uint32_t count,unsigned int shift,DrcStrFast &fast) {
+	count=drc_str_room(dst,drc_str_room(src,count,shift),shift);
+	if (count<2 || !drc_str_ask(fast,dst)) return 0;
+	const HostPt hs=get_tlb_read(src);
+	const HostPt hd=get_tlb_write(dst);
+	if (!hs || !hd) { drc_str_miss(fast,dst); return 0; }
+	const uint8_t * const ps=hs+src;
+	uint8_t * const pd=hd+dst;
+	const size_t bytes=(size_t)count<<shift;
+	if (pd+bytes<=ps || ps+bytes<=pd) memcpy(pd,ps,bytes);
+	else if (pd<=ps) memmove(pd,ps,bytes);
+	else {
+		// the target overlaps the source from above: every element is to
+		// see what the elements before it wrote
+		const size_t size=(size_t)1u<<shift;
+		for (size_t at=0;at<bytes;at+=size) {
+			uint8_t element[4];
+			for (size_t i=0;i<size;i++) element[i]=ps[at+i];
+			for (size_t i=0;i<size;i++) pd[at+i]=element[i];
+		}
+	}
+	return count;
+}
+
+static uint32_t drc_stos_run(PhysPt dst,uint32_t count,unsigned int shift,uint32_t val,DrcStrFast &fast) {
+	count=drc_str_room(dst,count,shift);
+	if (count<2 || !drc_str_ask(fast,dst)) return 0;
+	const HostPt hd=get_tlb_write(dst);
+	if (!hd) { drc_str_miss(fast,dst); return 0; }
+	uint8_t * const pd=hd+dst;
+	if (shift==0) memset(pd,(int)(val&0xffu),count);
+	else if (shift==1) { for (uint32_t i=0;i<count;i++) host_writew(pd+i*2u,(uint16_t)val); }
+	else { for (uint32_t i=0;i<count;i++) host_writed(pd+i*4u,val); }
+	return count;
+}
+
+
 static uint16_t DRC_CALL_CONV dynrec_movsb_word(uint16_t count,int16_t add_index,PhysPt si_base,PhysPt di_base) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_movsb_word(uint16_t count,int16_t add_index,PhysPt si_base,PhysPt di_base) {
 	uint16_t count_left;
@@ -1967,7 +2037,12 @@ static uint16_t DRC_CALL_CONV dynrec_movsb_word(uint16_t count,int16_t add_index
 		count=(uint16_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_si,di_base+reg_di,drc_str_room16(reg_di,drc_str_room16(reg_si,count,0),0),0,fast);
+			if (n) { reg_si+=n; reg_di+=n; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_di,mem_readb_inline(si_base+reg_si));
 		reg_si+=add_index;
@@ -1986,7 +2061,12 @@ static uint32_t DRC_CALL_CONV dynrec_movsb_dword(uint32_t count,int32_t add_inde
 		count= (uint32_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_esi,di_base+reg_edi,count,0,fast);
+			if (n) { reg_esi+=n; reg_edi+=n; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_edi,mem_readb_inline(si_base+reg_esi));
 		reg_esi+=add_index;
@@ -2006,7 +2086,12 @@ static uint16_t DRC_CALL_CONV dynrec_movsw_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_si,di_base+reg_di,drc_str_room16(reg_di,drc_str_room16(reg_si,count,1),1),1,fast);
+			if (n) { reg_si+=n<<1; reg_di+=n<<1; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_di,mem_readw_inline(si_base+reg_si));
 		reg_si+=add_index;
@@ -2026,7 +2111,12 @@ static uint32_t DRC_CALL_CONV dynrec_movsw_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_esi,di_base+reg_edi,count,1,fast);
+			if (n) { reg_esi+=n<<1; reg_edi+=n<<1; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_edi,mem_readw_inline(si_base+reg_esi));
 		reg_esi+=add_index;
@@ -2046,7 +2136,12 @@ static uint16_t DRC_CALL_CONV dynrec_movsd_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_si,di_base+reg_di,drc_str_room16(reg_di,drc_str_room16(reg_si,count,2),2),2,fast);
+			if (n) { reg_si+=n<<2; reg_di+=n<<2; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_di,mem_readd_inline(si_base+reg_si));
 		reg_si+=add_index;
@@ -2066,7 +2161,12 @@ static uint32_t DRC_CALL_CONV dynrec_movsd_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_movs_run(si_base+reg_esi,di_base+reg_edi,count,2,fast);
+			if (n) { reg_esi+=n<<2; reg_edi+=n<<2; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_edi,mem_readd_inline(si_base+reg_esi));
 		reg_esi+=add_index;
@@ -2199,7 +2299,12 @@ static uint16_t DRC_CALL_CONV dynrec_stosb_word(uint16_t count,int16_t add_index
 		count=(uint16_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_di,drc_str_room16(reg_di,count,0),0,reg_al,fast);
+			if (n) { reg_di+=n; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_di,reg_al);
 		reg_di+=add_index;
@@ -2217,7 +2322,12 @@ static uint32_t DRC_CALL_CONV dynrec_stosb_dword(uint32_t count,int32_t add_inde
 		count= (uint32_t)CPU_Cycles;
 		CPU_Cycles=0;
 	}
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_edi,count,0,reg_al,fast);
+			if (n) { reg_edi+=n; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writeb_inline(di_base+reg_edi,reg_al);
 		reg_edi+=add_index;
@@ -2236,7 +2346,12 @@ static uint16_t DRC_CALL_CONV dynrec_stosw_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_di,drc_str_room16(reg_di,count,1),1,reg_ax,fast);
+			if (n) { reg_di+=n<<1; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_di,reg_ax);
 		reg_di+=add_index;
@@ -2255,7 +2370,12 @@ static uint32_t DRC_CALL_CONV dynrec_stosw_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=1;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_edi,count,1,reg_ax,fast);
+			if (n) { reg_edi+=n<<1; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writew_inline(di_base+reg_edi,reg_ax);
 		reg_edi+=add_index;
@@ -2274,7 +2394,12 @@ static uint16_t DRC_CALL_CONV dynrec_stosd_word(uint16_t count,int16_t add_index
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_di,drc_str_room16(reg_di,count,2),2,reg_eax,fast);
+			if (n) { reg_di+=n<<2; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_di,reg_eax);
 		reg_di+=add_index;
@@ -2293,7 +2418,12 @@ static uint32_t DRC_CALL_CONV dynrec_stosd_dword(uint32_t count,int32_t add_inde
 		CPU_Cycles=0;
 	}
 	add_index<<=2;
+	DrcStrFast fast={ 0xffffffffu, 0 };
 	for (;count>0;count--) {
+		if (add_index>0 && count>1) {
+			const uint32_t n=drc_stos_run(di_base+reg_edi,count,2,reg_eax,fast);
+			if (n) { reg_edi+=n<<2; count-=n-1; continue; }
+		}
 		drc_str_remaining=(uint32_t)(count_left+count);	// for a page fault in here
 		mem_writed_inline(di_base+reg_edi,reg_eax);
 		reg_edi+=add_index;

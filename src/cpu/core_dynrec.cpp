@@ -139,6 +139,7 @@ static struct {
 	uint32_t protected_regs[8];	// space to save/restore register values
 	uint32_t fault_marker;		// the instruction a called function belongs to (drc_emit_call_marker)
 	uintptr_t call_target;		// the function drc_call_thunk is to call
+	bool in_thunk;				// in a function called through drc_call_thunk
 } core_dynrec;
 
 // Page faults in helper functions, without recursion. Generated code calls C
@@ -162,7 +163,7 @@ static struct {
 // [cpu] dynrec nonrecursive page fault=false gives the old way.
 #include <setjmp.h>
 static jmp_buf *drc_fault_jmp=NULL;	// set while generated code of the innermost dispatcher runs
-static bool drc_in_thunk=false;		// in a function called through drc_call_thunk
+#define drc_in_thunk core_dynrec.in_thunk
 bool drc_nonrecursive_fault=true;
 uint32_t drc_str_remaining=0;		// repeat count left in a string instruction (operators.h)
 
@@ -185,10 +186,13 @@ bool DRC_FaultCanThrow(void) {
 // from generated code take and return nothing else).
 static uintptr_t drc_call_thunk(uintptr_t a,uintptr_t b,uintptr_t c,uintptr_t d) {
 	typedef uintptr_t (*target_t)(uintptr_t,uintptr_t,uintptr_t,uintptr_t);
+	// one pointer for all three accesses (position independent code would
+	// otherwise work out the address of each)
+	auto * const state=&core_dynrec;
 	try {
-		drc_in_thunk=true;
-		const uintptr_t ret=((target_t)core_dynrec.call_target)(a,b,c,d);
-		drc_in_thunk=false;
+		state->in_thunk=true;
+		const uintptr_t ret=((target_t)state->call_target)(a,b,c,d);
+		state->in_thunk=false;
 		return ret;
 	}
 	catch (const GuestPageFaultException &pf) {
