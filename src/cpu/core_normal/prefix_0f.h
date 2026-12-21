@@ -161,6 +161,13 @@
 #if CPU_CORE >= CPU_ARCHTYPE_386
 	CASE_0F_B(0x19) CASE_0F_B(0x1A) CASE_0F_B(0x1B) CASE_0F_B(0x1C) CASE_0F_B(0x1D) CASE_0F_B(0x1E) CASE_0F_B(0x1F)         /* hinting NOPs */
 		if (CPU_ArchitectureType<CPU_ARCHTYPE_PPROSLOW) goto illegal_opcode;
+		{
+			/* they have a ModR/M byte, and with a memory operand an SIB byte and a
+			 * displacement, like "nopl 0x0(%eax,%eax,1)" (0F 1F 44 00 00): step over
+			 * them, the memory is not accessed. */
+			GetRM;
+			if (rm < 0xc0) { GetEAa; (void)eaa; }
+		}
 		break;
 #endif
 	CASE_0F_B(0x20)												/* MOV Rd.CRx */
