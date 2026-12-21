@@ -1700,39 +1700,10 @@ static bool DRC_CALL_CONV dynrec_idiv_byte(uint8_t op) {
 	return false;
 }
 
-static bool DRC_CALL_CONV dynrec_div_word(uint16_t op) DRC_FC;
-static bool DRC_CALL_CONV dynrec_div_word(uint16_t op) {
-	Bitu val=op;
-	if (val==0)	return CPU_PrepareException(0,0);
-	Bitu num=((uint32_t)reg_dx<<16)|reg_ax;
-	Bitu quo=num/val;
-	uint16_t rem=(uint16_t)(num % val);
-	uint16_t quo16=(uint16_t)(quo&0xffff);
-	if (quo!=(uint32_t)quo16) return CPU_PrepareException(0,0);
-	reg_dx=rem;
-	reg_ax=quo16;
-	return false;
-}
-
-static bool DRC_CALL_CONV dynrec_idiv_word(uint16_t op) DRC_FC;
-static bool DRC_CALL_CONV dynrec_idiv_word(uint16_t op) {
-	Bits val=(int16_t)op;
-	if (val==0) return CPU_PrepareException(0,0);
-	Bits num=(int32_t)((reg_dx<<16)|reg_ax);
-	Bits quo=num/val;
-	int16_t rem=(int16_t)(num % val);
-	int16_t quo16s=(int16_t)quo;
-	if (quo!=(int32_t)quo16s) return CPU_PrepareException(0,0);
-	reg_dx=rem;
-	reg_ax=quo16s;
-	return false;
-}
-
-// 64-bit by 32-bit division is a long library routine on 32-bit hosts without
-// a divide instruction for it (32-bit ARM). DIV and IDIV are done there with
-// 32-bit division when the upper half of the dividend is only its extension,
-// and otherwise from an estimate in double precision that one multiplication
-// puts right.
+// Division is a library routine on hosts without a divide instruction (32-bit
+// ARM before ARMv7VE; the 64-bit by 32-bit one is long everywhere on 32-bit
+// ARM). With a hardware FPU, DIV and IDIV are done there from an estimate in
+// double precision that one multiplication puts right.
 #if !defined(DRC_FAST_DIV64)
 # if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
 #  define DRC_FAST_DIV64 1
@@ -1758,17 +1729,57 @@ static INLINE uint32_t drc_udiv64_32(uint32_t hi,uint32_t lo,uint32_t d,uint32_t
 }
 #endif
 
+#if DRC_FAST_DIV64
+static INLINE uint32_t drc_udiv32(uint32_t n,uint32_t d,uint32_t *rem) {
+	return drc_udiv64_32(0,n,d,rem);
+}
+// d is not 0; the most negative number divided by -1 gives the most negative number
+static INLINE int32_t drc_sdiv32(int32_t n,int32_t d,int32_t *rem) {
+	uint32_t ur;
+	const uint32_t uq=drc_udiv32(n<0 ? 0u-(uint32_t)n : (uint32_t)n,d<0 ? 0u-(uint32_t)d : (uint32_t)d,&ur);
+	*rem=(int32_t)(n<0 ? 0u-ur : ur);
+	return (int32_t)(((n<0)!=(d<0)) ? 0u-uq : uq);
+}
+#else
+static INLINE uint32_t drc_udiv32(uint32_t n,uint32_t d,uint32_t *rem) { *rem=n%d; return n/d; }
+static INLINE int32_t drc_sdiv32(int32_t n,int32_t d,int32_t *rem) { *rem=n%d; return n/d; }
+#endif
+
+static bool DRC_CALL_CONV dynrec_div_word(uint16_t op) DRC_FC;
+static bool DRC_CALL_CONV dynrec_div_word(uint16_t op) {
+	Bitu val=op;
+	if (val==0)	return CPU_PrepareException(0,0);
+	Bitu num=((uint32_t)reg_dx<<16)|reg_ax;
+	uint32_t rem32;
+	Bitu quo=drc_udiv32((uint32_t)num,(uint32_t)val,&rem32);
+	uint16_t rem=(uint16_t)rem32;
+	uint16_t quo16=(uint16_t)(quo&0xffff);
+	if (quo!=(uint32_t)quo16) return CPU_PrepareException(0,0);
+	reg_dx=rem;
+	reg_ax=quo16;
+	return false;
+}
+
+static bool DRC_CALL_CONV dynrec_idiv_word(uint16_t op) DRC_FC;
+static bool DRC_CALL_CONV dynrec_idiv_word(uint16_t op) {
+	Bits val=(int16_t)op;
+	if (val==0) return CPU_PrepareException(0,0);
+	Bits num=(int32_t)((reg_dx<<16)|reg_ax);
+	int32_t rem32;
+	Bits quo=drc_sdiv32((int32_t)num,(int32_t)val,&rem32);
+	int16_t rem=(int16_t)rem32;
+	int16_t quo16s=(int16_t)quo;
+	if (quo!=(int32_t)quo16s) return CPU_PrepareException(0,0);
+	reg_dx=rem;
+	reg_ax=quo16s;
+	return false;
+}
+
 static bool DRC_CALL_CONV dynrec_div_dword(uint32_t op) DRC_FC;
 static bool DRC_CALL_CONV dynrec_div_dword(uint32_t op) {
 	Bitu val=op;
 	if (val==0) return CPU_PrepareException(0,0);
 #if DRC_FAST_DIV64
-	if (reg_edx==0) {
-		const uint32_t n=reg_eax;
-		reg_eax=n/op;
-		reg_edx=n%op;
-		return false;
-	}
 	if (reg_edx>=op) return CPU_PrepareException(0,0);	// the quotient needs more than 32 bits
 	uint32_t rem;
 	reg_eax=drc_udiv64_32(reg_edx,reg_eax,op,&rem);
@@ -1791,14 +1802,7 @@ static bool DRC_CALL_CONV dynrec_idiv_dword(uint32_t op) {
 	Bits val=(int32_t)op;
 	if (val==0) return CPU_PrepareException(0,0);
 #if DRC_FAST_DIV64
-	if (reg_edx==(uint32_t)((int32_t)reg_eax>>31)) {
-		// the dividend is a sign-extended 32-bit number (CDQ; IDIV)
-		const int32_t n=(int32_t)reg_eax;
-		if (n==INT32_MIN && val==-1) return CPU_PrepareException(0,0);
-		reg_eax=(uint32_t)(n/(int32_t)val);
-		reg_edx=(uint32_t)(n%(int32_t)val);
-		return false;
-	} else {
+	{
 		const bool nneg=(int32_t)reg_edx<0;
 		const bool dneg=val<0;
 		uint64_t un=(((uint64_t)reg_edx)<<32)|reg_eax;
