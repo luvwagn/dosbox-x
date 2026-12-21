@@ -1072,6 +1072,10 @@ static uint8_t * VGA_Draw_Indexed_VGA_CRTC_bmode_Line(Bitu vidstart, Bitu line) 
 	uint8_t *dst = TempLine;
 
 	vidstart &= ~3ul;
+	/* the usual case: the bytes are next to each other and the line does not
+	 * wrap around: the display memory itself is the line */
+	if (skip == 4u && (vidstart & vidmask) + count * 4u <= vidmask + 1u)
+		return (uint8_t*)&vram[vidstart & vidmask] + poff;
 	for (Bitu i = 0; i < count; i++) {
 		const uint8_t *src = &vram[vidstart & vidmask];
 		dst[0] = src[0];
@@ -6753,6 +6757,8 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 	else {
 		// TODO
 	}
+
+	VGA_UnchainedFast_Update();
 
 #if 0//DEBUG
 	if (vga.draw.draw_base_size != 0) {

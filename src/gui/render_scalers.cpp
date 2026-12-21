@@ -271,6 +271,60 @@ ScalerLineBlock_t ScalerCache = {
 };
 #endif
 
+/* 8-bit to 8-bit output without and with doubled width, a whole line at a
+ * time: one memcmp() against the cached line, then a copy, with the pixels
+ * doubled 16 at a time where the host has NEON. The generic functions above
+ * go through the line pixel by pixel; an indexed display at 320 pixels across
+ * takes this path for every line of every frame. */
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+# include <arm_neon.h>
+#endif
+
+template <const unsigned int scalewidth> static inline void Normal_8_8_R_Line(const void *s) {
+#ifdef RENDER_NULL_INPUT
+	if (!s) {
+		render.scale.cacheRead += render.scale.cachePitch;
+		ScalerAddLines( 0, Scaler_Aspect[ render.scale.outLine++ ] );
+		return;
+	}
+#endif
+	const uint8_t *src = (const uint8_t*)s;
+	uint8_t *cache = (uint8_t*)(render.scale.cacheRead);
+	uint8_t *line0 = (uint8_t*)(render.scale.outWrite);
+	const size_t width = (size_t)render.src.width;
+	Bitu hadChange = 0;
+
+	render.scale.cacheRead += render.scale.cachePitch;
+	if (memcmp(src,cache,width) != 0) {
+		hadChange = 1;
+		memcpy(cache,src,width);
+		if (scalewidth == 1) {
+			memcpy(line0,src,width);
+		} else {
+			size_t x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+			for (; x + 16 <= width; x += 16) {
+				uint8x16x2_t twice;
+				twice.val[0] = twice.val[1] = vld1q_u8(src + x);
+				vst2q_u8(line0 + 2*x, twice);	/* interleaved: each pixel twice */
+			}
+#endif
+			for (; x < width; x++)
+				line0[2*x] = line0[2*x+1] = src[x];
+		}
+	}
+	const Bitu scaleLines = Scaler_Aspect[ render.scale.outLine++ ];
+	if ( scaleLines - 1 && hadChange ) {
+		memcpy( render.scale.outWrite + render.scale.outPitch,
+			render.scale.outWrite,
+			width * scalewidth);
+	}
+	ScalerAddLines( hadChange, scaleLines );
+}
+
+static void Normal1x_8_8_R_Line(const void *s) { Normal_8_8_R_Line<1>(s); }
+static void NormalDw_8_8_R_Line(const void *s) { Normal_8_8_R_Line<2>(s); }
+
 ScalerSimpleBlock_t ScaleNormal1x = {
 	"Normal",
 	GFX_CAN_8|GFX_CAN_15|GFX_CAN_16|GFX_CAN_32|GFX_NORMALSCALE,
@@ -281,11 +335,11 @@ ScalerSimpleBlock_t ScaleNormal1x = {
 {	nullptr,		Normal1x_32_15_L,	Normal1x_32_16_L,	Normal1x_32_32_L},
 {	Normal1x_8_8_L,		Normal1x_9_15_L ,	Normal1x_9_16_L ,	Normal1x_9_32_L }
 },{
-{	Normal1x_8_8_R,		Normal1x_8_15_R ,	Normal1x_8_16_R ,	Normal1x_8_32_R },
+{	Normal1x_8_8_R_Line,	Normal1x_8_15_R ,	Normal1x_8_16_R ,	Normal1x_8_32_R },
 {	nullptr,		Normal1x_15_15_R,	Normal1x_15_16_R,	Normal1x_15_32_R},
 {	nullptr,		Normal1x_16_15_R,	Normal1x_16_16_R,	Normal1x_16_32_R},
 {	nullptr,		Normal1x_32_15_R,	Normal1x_32_16_R,	Normal1x_32_32_R},
-{	Normal1x_8_8_R,		Normal1x_9_15_R ,	Normal1x_9_16_R ,	Normal1x_9_32_R }
+{	Normal1x_8_8_R_Line,	Normal1x_9_15_R ,	Normal1x_9_16_R ,	Normal1x_9_32_R }
 }};
 
 ScalerSimpleBlock_t ScaleNormalDw = {
@@ -298,11 +352,11 @@ ScalerSimpleBlock_t ScaleNormalDw = {
 {	nullptr,		NormalDw_32_15_L,	NormalDw_32_16_L,	NormalDw_32_32_L},
 {	NormalDw_8_8_L,		NormalDw_9_15_L ,	NormalDw_9_16_L ,	NormalDw_9_32_L }
 },{
-{	NormalDw_8_8_R,		NormalDw_8_15_R ,	NormalDw_8_16_R ,	NormalDw_8_32_R },
+{	NormalDw_8_8_R_Line,	NormalDw_8_15_R ,	NormalDw_8_16_R ,	NormalDw_8_32_R },
 {	nullptr,		NormalDw_15_15_R,	NormalDw_15_16_R,	NormalDw_15_32_R},
 {	nullptr,		NormalDw_16_15_R,	NormalDw_16_16_R,	NormalDw_16_32_R},
 {	nullptr,		NormalDw_32_15_R,	NormalDw_32_16_R,	NormalDw_32_32_R},
-{	NormalDw_8_8_R,		NormalDw_9_15_R ,	NormalDw_9_16_R ,	NormalDw_9_32_R }
+{	NormalDw_8_8_R_Line,	NormalDw_9_15_R ,	NormalDw_9_16_R ,	NormalDw_9_32_R }
 }};
 
 ScalerSimpleBlock_t ScaleNormalDh = {

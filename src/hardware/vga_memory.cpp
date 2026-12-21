@@ -632,6 +632,37 @@ public:
 // so that DOS games using 256-color unchained mode in a simple way, or games with simple handling
 // of 16-color planar modes, can see a performance improvement. Reading still uses the slower generic
 // code because it's uncommon to read back and the unchained mode has planar actions to it.
+/* What a write through VGA_UnchainedVGA_Fast_Handler needs, gathered in one
+ * place. The values live all over the vga structure (and, in a position
+ * independent build, behind the GOT); a 256-colour unchained ("mode X")
+ * program writes every pixel through that handler, so it reads copies kept
+ * here instead. VGA_UnchainedFast_Update() refreshes them and is called
+ * wherever one of the originals changes. */
+struct VGA_UnchainedFastState {
+	uint32_t *linear;		/* vga.mem.linear */
+	uint32_t page_mask;		/* vgapages.mask */
+	uint32_t bank;			/* vga.svga.bank_read_full */
+	uint32_t mem_mask;		/* vga.mem.memmask >> 2 */
+	uint32_t draw_base;		/* vga.draw.draw_base_planar */
+	uint32_t draw_size;		/* vga.draw.draw_base_size */
+	uint32_t map_mask;		/* vga.config.full_map_mask */
+	uint32_t not_map_mask;	/* vga.config.full_not_map_mask */
+	bool *must_complete_frame;	/* &vga.draw.must_complete_frame */
+};
+static VGA_UnchainedFastState vga_ufast;
+
+void VGA_UnchainedFast_Update(void) {
+	vga_ufast.linear = (uint32_t*)vga.mem.linear;
+	vga_ufast.page_mask = (uint32_t)vgapages.mask;
+	vga_ufast.bank = (uint32_t)vga.svga.bank_read_full;
+	vga_ufast.mem_mask = (uint32_t)(vga.mem.memmask >> 2u);
+	vga_ufast.draw_base = (uint32_t)vga.draw.draw_base_planar;
+	vga_ufast.draw_size = (uint32_t)vga.draw.draw_base_size;
+	vga_ufast.map_mask = vga.config.full_map_mask;
+	vga_ufast.not_map_mask = vga.config.full_not_map_mask;
+	vga_ufast.must_complete_frame = &vga.draw.must_complete_frame;
+}
+
 class VGA_UnchainedVGA_Fast_Handler : public VGA_UnchainedVGA_Handler {
 public:
 	VGA_UnchainedVGA_Fast_Handler() : VGA_UnchainedVGA_Handler() {}
@@ -669,17 +700,43 @@ public:
 	 * class forwards them to the functions above with a second virtual call;
 	 * for a 256-colour unchained mode game that draws straight to video
 	 * memory that is one call per pixel, so do the work here. */
+	/* one byte at planar address a, as writeHandler8 does it */
+	static INLINE void fast_write8(const VGA_UnchainedFastState &f,const PhysPt a,uint32_t val) {
+		/* everything is read before anything is written: the stores could
+		 * otherwise alias the state and make the compiler read it again */
+		uint32_t * const p = f.linear + a;
+		const uint32_t keep = f.not_map_mask, mask = f.map_mask;
+		const bool visible = (a-f.draw_base) < f.draw_size;
+		bool * const must_complete = f.must_complete_frame;
+		val |= val << 8u;
+		val |= val << 16u;	/* ExpandTable[val] */
+		*p = (*p & keep) + (val & mask);
+		if (visible) *must_complete = true;
+	}
+	static INLINE PhysPt fast_map(const VGA_UnchainedFastState &f,const PhysPt addr) {
+		return ((PAGING_GetPhysicalAddress(addr)&f.page_mask)+f.bank)&f.mem_mask;
+	}
 	bool writeb_checked(PhysPt addr, uint8_t val) override {
-		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
-		do_write<uint8_t>(addr,val); return false;
+		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
+		const VGA_UnchainedFastState &f = vga_ufast;
+		fast_write8(f,fast_map(f,addr),val);
+		return false;
 	}
 	bool writew_checked(PhysPt addr,uint16_t val) override {
-		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
-		do_write<uint16_t>(addr,val); return false;
+		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
+		const VGA_UnchainedFastState &f = vga_ufast;
+		fast_write8(f,fast_map(f,addr),val & 0xffu);
+		fast_write8(f,fast_map(f,addr+1u),val >> 8u);
+		return false;
 	}
 	bool writed_checked(PhysPt addr,uint32_t val) override {
-		if (vga_memio_delay_ns > 0) VGAMEM_USEC_write_delay();
-		do_write<uint32_t>(addr,val); return false;
+		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
+		const VGA_UnchainedFastState &f = vga_ufast;
+		fast_write8(f,fast_map(f,addr),val & 0xffu);
+		fast_write8(f,fast_map(f,addr+1u),(val >> 8u) & 0xffu);
+		fast_write8(f,fast_map(f,addr+2u),(val >> 16u) & 0xffu);
+		fast_write8(f,fast_map(f,addr+3u),val >> 24u);
+		return false;
 	}
 };
 
@@ -2561,6 +2618,7 @@ void VGA_SetupHandlers(void) {
 		vga.svga.bank_read_full = vga.svga.bank_read*vga.svga.bank_size;
 		vga.svga.bank_write_full = vga.svga.bank_write*vga.svga.bank_size;
 	}
+	VGA_UnchainedFast_Update();
 	bool runeten = false;
 	PageHandler *newHandler;
 	switch (machine) {
@@ -2877,6 +2935,7 @@ range_done:
 #if C_DEBUG
 	if (control->opt_display2) DISP2_SetPageHandler();
 #endif
+	VGA_UnchainedFast_Update();
 	PAGING_ClearTLB();
 }
 
@@ -2988,6 +3047,7 @@ void VGA_SetupMemory() {
 	    vga.draw.linear_base = vga.mem.linear;
         vga.tandy.draw_base = vga.mem.linear;
         vga.tandy.mem_base = vga.mem.linear;
+        VGA_UnchainedFast_Update();
 
         /* PC-98 pointers */
         pc98_pgraph_current_cpu_page = vga.mem.linear + PC98_VRAM_GRAPHICS_OFFSET;
