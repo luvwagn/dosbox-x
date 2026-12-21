@@ -3800,7 +3800,13 @@ public:
 						int percval=0;
 						std::istringstream stream(str);
 						stream >> percval;
-						if ((percval>0) && (percval<=105)) CPU_CyclePercUsed=(int32_t)percval;
+						if ((percval>0) && (percval<=
+#ifdef C_AAR
+							110 /* the idle share is large on a slow host: let "max 110%" aim at 99% load */
+#else
+							105
+#endif
+							)) CPU_CyclePercUsed=(int32_t)percval;
 					} else if (str=="limit") {
 						cmdnum++;
 						if (cmd.FindCommand((unsigned int)cmdnum,str)) {
@@ -3826,7 +3832,13 @@ public:
 							int percval=0;
 							std::istringstream stream(str);
 							stream >> percval;
-							if ((percval>0) && (percval<=105)) CPU_CyclePercUsed=(int32_t)percval;
+							if ((percval>0) && (percval<=
+#ifdef C_AAR
+							110 /* the idle share is large on a slow host: let "max 110%" aim at 99% load */
+#else
+							105
+#endif
+							)) CPU_CyclePercUsed=(int32_t)percval;
 						} else if (str=="limit") {
 							cmdnum++;
 							if (cmd.FindCommand((unsigned int)cmdnum,str)) {

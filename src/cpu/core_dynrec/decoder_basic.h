@@ -853,21 +853,29 @@ static bool drc_inline_ok(HostReg a, HostReg b) {
 }
 
 /* Emits the TLB lookup for reg_addr; leaves the host base in temp1 and
- * returns the positions of the branches to the slow path (0 when unused). */
+ * returns the positions of the branches to the slow path (0 when unused).
+ * HOST_r9 holds &paging.tlb.read[0] (gen_run_code loads it). */
 static void drc_inline_lookup(HostReg reg_addr, Bitu size, bool write,
                               uint32_t *to_slow_cross, uint32_t *to_slow_null) {
+	const uint32_t write_off = (uint32_t)((uintptr_t)&paging.tlb.write[0] - (uintptr_t)&paging.tlb.read[0]);
 	*to_slow_cross = 0;
 	if (size > 1) {
-		/* crosses a page when bit 12 or above differs from the last byte's */
-		cache_addd( ADD_IMM(temp1, reg_addr, size - 1, 0) );
-		cache_addd( ARMI_EOR_REG(temp1, temp1, reg_addr) );
-		cache_addd( ARMI_MOVS_LSR(temp1, temp1, 12) );
-		cache_addd( BNE_FWD(0) );
+		/* crosses a page when (addr & 0xfff) + size - 1 carries out of 12 bits */
+		cache_addd( MOV_REG_LSL_IMM(temp1, reg_addr, 20) );
+		cache_addd( 0xe3700000u + (temp1 << 16) + (uint32_t)(size - 1) + (12u << 7) );  // cmn temp1, #(size-1) << 20
+		cache_addd( 0x2a000000u );                                                      // bcs slow
 		*to_slow_cross = (uint32_t)cache.pos - 4;
 	}
-	gen_mov_dword_to_reg_imm(temp2, write ? (uint32_t)&paging.tlb.write[0] : (uint32_t)&paging.tlb.read[0]);
 	cache_addd( MOV_REG_LSR_IMM(temp1, reg_addr, 12) );
-	cache_addd( ARMI_LDR_REG_LSL(temp1, temp2, temp1, 2) );
+	if (!write) {
+		cache_addd( ARMI_LDR_REG_LSL(temp1, HOST_r9, temp1, 2) );
+	} else if (write_off == 0x400000u) {
+		cache_addd( ADD_IMM(temp2, HOST_r9, 1, 10) );                                    // add temp2, r9, #0x400000
+		cache_addd( ARMI_LDR_REG_LSL(temp1, temp2, temp1, 2) );
+	} else {
+		gen_mov_dword_to_reg_imm(temp2, (uint32_t)&paging.tlb.write[0]);
+		cache_addd( ARMI_LDR_REG_LSL(temp1, temp2, temp1, 2) );
+	}
 	cache_addd( CMP_IMM(temp1, 0, 0) );
 	cache_addd( BEQ_FWD(0) );
 	*to_slow_null = (uint32_t)cache.pos - 4;

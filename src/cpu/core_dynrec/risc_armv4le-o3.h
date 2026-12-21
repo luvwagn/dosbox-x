@@ -912,7 +912,15 @@ static void INLINE gen_fill_branch_long(uint32_t data) {
 
 static void gen_run_code(void) {
 #if C_TARGETCPU == ARMV7LE
+#ifdef C_AAR
+	/* dosbox-x-aar: r9 holds the TLB base for the inline memory accesses
+	 * (decoder_basic.h); a3 is pushed with it to keep sp 8-byte aligned. */
+	cache_addd(0xe92d4ff8);			// stmfd sp!, {a4,v1-v8,lr}
+	cache_addd( MOVW(HOST_r9, ((uint32_t)&paging.tlb.read[0]) & 0xffff) );
+	cache_addd( MOVT(HOST_r9, ((uint32_t)&paging.tlb.read[0]) >> 16) );
+#else
 	cache_addd(0xe92d4df0);			// stmfd sp!, {v1-v5,v7,v8,lr}
+#endif
 
 	cache_addd( MOVW(FC_SEGS_ADDR, ((uint32_t)&Segs) & 0xffff) );      // movw FC_SEGS_ADDR, #(&Segs & 0xffff)
 	cache_addd( MOVT(FC_SEGS_ADDR, ((uint32_t)&Segs) >> 16) );      // movt FC_SEGS_ADDR, #(&Segs >> 16)
@@ -961,7 +969,11 @@ static void gen_run_code(void) {
 
 // return from a function
 static void gen_return_function(void) {
+#if defined(C_AAR) && (C_TARGETCPU == ARMV7LE)
+	cache_addd(0xe8bd8ff8);			// ldmfd sp!, {a4,v1-v8,pc}
+#else
 	cache_addd(0xe8bd8df0);			// ldmfd sp!, {v1-v5,v7,v8,pc}
+#endif
 }
 
 #ifdef DRC_FLAGS_INVALIDATION
