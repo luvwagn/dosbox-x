@@ -1388,6 +1388,83 @@ static void dyn_branchflag_to_reg(BranchTypes btype) {
 }
 
 
+#if (C_TARGETCPU == ARMV7LE)
+/* A conditional jump right after an instruction whose lazy-flags type is
+ * known: compare the operands (or test the result) that instruction left in
+ * lflags with the host's own compare, and branch on the host's flags.
+ * Emits the code and returns the position of the branch that is taken when
+ * the x86 condition holds (for gen_fill_branch); returns 0 and emits
+ * nothing when this type and condition are not handled.
+ *
+ * Operands of byte and word operations are shifted to the top of the
+ * register, where the host's N, Z, C and V mean the same as for the narrow
+ * operation. After a host compare a - b: x86 CF (borrow) is the host's C
+ * clear; SF, ZF and OF are N, Z and V. */
+static DRC_PTR_SIZE_IM dyn_branch_on_known_flags(BranchTypes btype,Bitu type) {
+	enum { K_SUB, K_LOGIC, K_RES } kind;
+	uint32_t shift, cond;
+
+	switch (type) {
+		case t_CMPb: case t_SUBb: kind=K_SUB; shift=24; break;
+		case t_CMPw: case t_SUBw: kind=K_SUB; shift=16; break;
+		case t_CMPd: case t_SUBd: kind=K_SUB; shift=0; break;
+		case t_TESTb: case t_ANDb: case t_ORb: case t_XORb: kind=K_LOGIC; shift=24; break;
+		case t_TESTw: case t_ANDw: case t_ORw: case t_XORw: kind=K_LOGIC; shift=16; break;
+		case t_TESTd: case t_ANDd: case t_ORd: case t_XORd: kind=K_LOGIC; shift=0; break;
+		case t_ADDb: case t_INCb: case t_DECb: kind=K_RES; shift=24; break;
+		case t_ADDw: case t_INCw: case t_DECw: kind=K_RES; shift=16; break;
+		case t_ADDd: case t_INCd: case t_DECd: kind=K_RES; shift=0; break;
+		default: return 0;
+	}
+	// host condition codes: EQ 0, NE 1, CS 2, CC 3, MI 4, PL 5, VS 6, VC 7,
+	// HI 8, LS 9, GE 10, LT 11, GT 12, LE 13
+	if (kind==K_SUB) {
+		switch (btype) {
+			case BR_O: cond=6; break;	case BR_NO: cond=7; break;
+			case BR_B: cond=3; break;	case BR_NB: cond=2; break;
+			case BR_Z: cond=0; break;	case BR_NZ: cond=1; break;
+			case BR_BE: cond=9; break;	case BR_NBE: cond=8; break;
+			case BR_S: cond=4; break;	case BR_NS: cond=5; break;
+			case BR_L: cond=11; break;	case BR_NL: cond=10; break;
+			case BR_LE: cond=13; break;	case BR_NLE: cond=12; break;
+			default: return 0;	// parity
+		}
+	} else if (kind==K_LOGIC) {
+		// CF and OF are clear: compare the result with zero
+		switch (btype) {
+			case BR_Z: case BR_BE: cond=0; break;
+			case BR_NZ: case BR_NBE: cond=1; break;
+			case BR_S: case BR_L: cond=4; break;
+			case BR_NS: case BR_NL: cond=5; break;
+			case BR_LE: cond=13; break;	case BR_NLE: cond=12; break;
+			default: return 0;
+		}
+	} else {
+		// only the flags that depend on the result alone
+		switch (btype) {
+			case BR_Z: cond=0; break;	case BR_NZ: cond=1; break;
+			case BR_S: cond=4; break;	case BR_NS: cond=5; break;
+			default: return 0;
+		}
+	}
+
+	gen_mov_dword_to_reg_imm(temp1,(uint32_t)&lflags);
+	if (kind==K_SUB) {
+		cache_addd( LDR_IMM(HOST_a1,temp1,offsetof(LazyFlags,var1)) );
+		cache_addd( LDR_IMM(HOST_a2,temp1,offsetof(LazyFlags,var2)) );
+		if (shift) cache_addd( MOV_REG_LSL_IMM(HOST_a1,HOST_a1,shift) );
+		cache_addd( 0xe1500000u + (HOST_a1 << 16) + HOST_a2 + (shift << 7) );	// cmp a1, a2, lsl #shift
+	} else {
+		cache_addd( LDR_IMM(HOST_a1,temp1,offsetof(LazyFlags,res)) );
+		if (shift) cache_addd( MOV_REG_LSL_IMM(HOST_a1,HOST_a1,shift) );
+		cache_addd( CMP_IMM(HOST_a1,0,0) );
+	}
+	cache_addd( (cond << 28) | 0x0a000000u );	// b<cond> taken
+	return (DRC_PTR_SIZE_IM)cache.pos-4;
+}
+#define DRC_BRANCH_ON_KNOWN_FLAGS 1
+#endif
+
 static void DRC_CALL_CONV dynrec_mul_byte(uint8_t op) DRC_FC;
 static void DRC_CALL_CONV dynrec_mul_byte(uint8_t op) {
 	FillFlagsNoCFOF();

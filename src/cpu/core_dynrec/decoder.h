@@ -113,6 +113,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.seg_prefix=0;
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
+		drc_prev_op_start=decode.cycles ? decode.op_start : (PhysPt)~0u;
 		decode.cycles++;
 		decode.op_start=decode.code;
 restart_prefix:

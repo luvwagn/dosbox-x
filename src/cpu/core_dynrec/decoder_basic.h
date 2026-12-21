@@ -1382,6 +1382,16 @@ static void gen_restore_reg(HostReg reg,HostReg dest_reg) {
 // they try to find out if a function can be replaced by another
 // one that does not generate any flags at all
 
+// The last instruction that set the condition flags through a function whose
+// lazy-flags type is known at translation time, and the instruction before the
+// one being translated. A conditional jump that directly follows such an
+// instruction can test the saved operands itself (dyn_branch_on_known_flags)
+// instead of calling a flag function.
+bool drc_branch_on_known_flags=true; // [cpu] dynrec known flags branch
+static PhysPt drc_flagsrc_op=(PhysPt)~0u;
+static Bitu drc_flagsrc_type=0;
+static PhysPt drc_prev_op_start=(PhysPt)~0u;
+
 static Bitu mf_functions_num=0;
 static struct {
 	uint8_t* pos;
@@ -1390,6 +1400,8 @@ static struct {
 } mf_functions[64];
 
 static void InitFlagsOptimization(void) {
+	drc_flagsrc_op=(PhysPt)~0u;
+	drc_prev_op_start=(PhysPt)~0u;
 	mf_functions_num=0;
 }
 
@@ -1409,6 +1421,8 @@ static void InvalidateFlags(void) {
 // because the current instruction destroys all condition flags and
 // the flags are not required before
 template <typename T> static void InvalidateFlags(const T current_simple_function,Bitu flags_type) {
+	drc_flagsrc_op=decode.op_start;
+	drc_flagsrc_type=flags_type;
 #ifdef DRC_FLAGS_INVALIDATION
 	for (Bitu ct=0; ct<mf_functions_num; ct++) {
 		gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
@@ -1424,6 +1438,8 @@ template <typename T> static void InvalidateFlags(const T current_simple_functio
 // destroys all condition flags and the flags weren't needed in-between
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,Bitu flags_type) {
+	drc_flagsrc_op=decode.op_start;
+	drc_flagsrc_type=flags_type;
 #ifdef DRC_FLAGS_INVALIDATION
 	mf_functions[mf_functions_num].pos=cache.pos;
 	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
@@ -1436,6 +1452,7 @@ template <typename T> static void InvalidateFlagsPartially(const T current_simpl
 // destroys all condition flags and the flags weren't needed in-between
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,DRC_PTR_SIZE_IM cpos,Bitu flags_type) {
+	drc_flagsrc_op=(PhysPt)~0u; // the call was made earlier: not tracked
 #ifdef DRC_FLAGS_INVALIDATION
 	mf_functions[mf_functions_num].pos=(uint8_t*)cpos;
 	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);

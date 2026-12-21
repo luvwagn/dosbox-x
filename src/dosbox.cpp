@@ -3137,6 +3137,10 @@ void DOSBOX_SetupConfigSections(void) {
     /* I would like "auto" as the default so FPU emulation is enabled for 486 or higher, disabled for 386 and lower.
      * However it is better to always emulate the FPU (default "true") like DOSBox SVN to remain compatible with
      * existing dosbox.conf files. */
+    Pbool = secprop->Add_bool("dynrec known flags branch",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a conditional jump that directly follows a compare, test or\n"
+                    "other arithmetic instruction tests that instruction's operands with the host's own compare\n"
+                    "instead of calling a flag function. Turn off to rule it out when a program misbehaves.");
 #ifdef C_AAR
     Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"

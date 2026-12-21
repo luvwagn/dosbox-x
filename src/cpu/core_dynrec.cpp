@@ -41,6 +41,7 @@
 #include "cpu.h"
 #include "debug.h"
 #include "paging.h"
+#include "control.h"
 #ifdef C_AAR
 #include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
 #endif
@@ -476,6 +477,10 @@ void CPU_Core_Dynrec_Init(void) {
 }
 
 void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
+	{
+		Section_prop *section = static_cast<Section_prop *>(control->GetSection("cpu"));
+		if (section != NULL) drc_branch_on_known_flags = section->Get_bool("dynrec known flags branch");
+	}
 	// Initialize code cache and dynamic blocks
 	cache_init(enable_cache);
 }
