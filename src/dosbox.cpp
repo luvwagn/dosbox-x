@@ -3145,6 +3145,9 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool->Set_help("Dynamic recompiler (ARM hosts): 32-bit ADD, SUB, CMP, AND, OR, XOR and TEST store their lazy\n"
                     "flags inline instead of calling a function, and a conditional jump that follows branches on\n"
                     "the host's flags. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("dynrec return cache",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a near RET finds the block to continue with in a small table\n"
+                    "and jumps to it, instead of returning to the dispatcher. Turn off to rule it out when a program misbehaves.");
 #ifdef C_AAR
     Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"

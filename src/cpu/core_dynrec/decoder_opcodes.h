@@ -1265,6 +1265,38 @@ static void dyn_loop(LoopTypes type) {
 }
 
 
+// Leave the block for the address in reg_eip, which is also in FC_RETOP: to
+// the block the return cache (drc_indirect in core_dynrec.cpp) has for it,
+// otherwise to the dispatcher.
+static void dyn_return_indirect(void) {
+#ifdef DRC_INLINE_TLB
+	if (drc_indirect_cache) {
+		MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,DRC_SEG_CS);
+		cache_addd( ADD_REG_LSL_IMM(FC_ADDR, FC_ADDR, FC_RETOP, 0) );      // add FC_ADDR, FC_ADDR, FC_RETOP (linear address)
+		gen_mov_dword_to_reg_imm(temp2,(uint32_t)&drc_indirect[0]);
+		cache_addd( MOV_REG_LSL_IMM(temp1, FC_ADDR, 22) );      // the low 10 bits, times 16, is the entry
+		cache_addd( ADD_REG_LSL_IMM(temp2, temp2, temp1, 18) | 0x20u );      // add temp2, temp2, temp1, lsr #18
+		cache_addd( LDR_IMM(temp1, temp2, offsetof(DrcIndirectEntry,ip_point)) );
+		cache_addd( 0xe1500000u + (temp1 << 16) + FC_ADDR );      // cmp temp1, FC_ADDR
+		cache_addd( 0x1a000000u );      // bne miss
+		const DRC_PTR_SIZE_IM miss1=(DRC_PTR_SIZE_IM)cache.pos-4;
+		// the page must still have the handler the block belongs to
+		cache_addd( MOV_REG_LSR_IMM(temp1, FC_ADDR, 12) );
+		gen_mov_dword_to_reg_imm(temp3,(uint32_t)&paging.tlb.readhandler[0]);
+		cache_addd( ARMI_LDR_REG_LSL(temp1, temp3, temp1, 2) );
+		cache_addd( LDR_IMM(temp3, temp2, offsetof(DrcIndirectEntry,handler)) );
+		cache_addd( 0xe1500000u + (temp1 << 16) + temp3 );      // cmp temp1, temp3
+		cache_addd( 0x1a000000u );      // bne miss
+		const DRC_PTR_SIZE_IM miss2=(DRC_PTR_SIZE_IM)cache.pos-4;
+		cache_addd( LDR_IMM(temp1, temp2, offsetof(DrcIndirectEntry,start)) );
+		cache_addd( BX(temp1) );      // bx temp1
+		gen_fill_branch(miss1);
+		gen_fill_branch(miss2);
+	}
+#endif
+	dyn_return(BR_Normal);
+}
+
 static void dyn_ret_near(uint16_t bytes) {
 	dyn_reduce_cycles();
 
@@ -1276,7 +1308,7 @@ static void dyn_ret_near(uint16_t bytes) {
 	gen_mov_word_from_reg(FC_RETOP,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),true);
 
 	if (bytes) gen_add_direct_word(&reg_esp,bytes,true);
-	dyn_return(BR_Normal);
+	dyn_return_indirect();
 	dyn_closeblock();
 }
 

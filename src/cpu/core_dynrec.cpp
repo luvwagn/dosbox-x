@@ -140,6 +140,30 @@ static struct {
 } core_dynrec;
 
 
+// Targets of near returns: the blocks that the dispatcher last ran at 1024
+// linear addresses. A RET in generated code looks its target up here and
+// jumps straight to the block, as a linked jump would, instead of going back
+// to the dispatcher (which is several times more work than the RET). An
+// entry is used only while the TLB still shows the code page handler it was
+// found with, and all entries go whenever any block is removed.
+struct DrcIndirectEntry {
+	PhysPt ip_point;			// linear address of the block's first instruction
+	const void *handler;		// the page's CodePageHandlerDynRec, as a PageHandler
+	const uint8_t *start;		// the block's code (cache.xstart)
+	uint32_t unused;
+};
+#define DRC_INDIRECT_ENTRIES 1024
+static DrcIndirectEntry drc_indirect[DRC_INDIRECT_ENTRIES];
+static bool drc_indirect_used=false;
+bool drc_indirect_cache=true;	// [cpu] dynrec return cache
+
+static INLINE void drc_indirect_flush(void) {
+	if (drc_indirect_used) {
+		memset(drc_indirect,0,sizeof(drc_indirect));
+		drc_indirect_used=false;
+	}
+}
+
 #include "core_dynrec/cache.h"
 
 #define X86			0x01
@@ -346,6 +370,14 @@ Bits CPU_Core_Dynrec_Run(void) {
 			}
 		}
 
+		if (drc_indirect_cache) {
+			DrcIndirectEntry &entry=drc_indirect[ip_point&(DRC_INDIRECT_ENTRIES-1)];
+			entry.ip_point=ip_point;
+			entry.handler=static_cast<PageHandler*>(chandler);
+			entry.start=block->cache.xstart;
+			drc_indirect_used=true;
+		}
+
 run_block:
 #ifdef C_AAR
 		AARPROF_COUNT(AARPROF_C_BLOCKS_RUN);
@@ -483,6 +515,7 @@ void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
 #ifdef DRC_INLINE_LAZY_FLAGS
 		if (section != NULL) drc_inline_lazy_flags = section->Get_bool("dynrec inline flags");
 #endif
+		if (section != NULL) drc_indirect_cache = section->Get_bool("dynrec return cache");
 	}
 	// Initialize code cache and dynamic blocks
 	cache_init(enable_cache);
