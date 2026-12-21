@@ -706,18 +706,26 @@
 	CASE_0F_B(0xc0)												/* XADD Gb,Eb */
 		{
 			if (CPU_ArchitectureType<CPU_ARCHTYPE_486OLD) goto illegal_opcode;
-			GetRMrb;auto oldrmrb=lf_var2b=*rmrb;
-			if (rm >= 0xc0 ) {GetEArb;lf_var1b=*rmrb=*earb;*earb+=oldrmrb;lf_resb=*earb;}
-			else {GetEAa;lf_var1b=*rmrb=LoadMb(eaa);SaveMb(eaa,lf_resb=*rmrb+oldrmrb);}
+			GetRMrb;auto oldrmrb=*rmrb;
+			if (rm >= 0xc0 ) {GetEArb;lf_var2b=oldrmrb;lf_var1b=*rmrb=*earb;*earb+=oldrmrb;lf_resb=*earb;}
+			else {
+				/* register and flags only once the write has not faulted: the instruction may run again */
+				GetEAa;const auto val=LoadMb(eaa);const auto sum=(decltype(val))(val+oldrmrb);SaveMb(eaa,sum);
+				lf_var2b=oldrmrb;lf_var1b=*rmrb=val;lf_resb=sum;
+			}
 			lflags.type=t_ADDb;
 			break;
 		}
 	CASE_0F_W(0xc1)												/* XADD Gw,Ew */
 		{
 			if (CPU_ArchitectureType<CPU_ARCHTYPE_486OLD) goto illegal_opcode;
-			GetRMrw;auto oldrmrw=lf_var2w=*rmrw;
-			if (rm >= 0xc0 ) {GetEArw;lf_var1w=*rmrw=*earw;*earw+=oldrmrw;lf_resw=*earw;}
-			else {GetEAa;lf_var1w=*rmrw=LoadMw(eaa);SaveMw(eaa,lf_resw=*rmrw+oldrmrw);}
+			GetRMrw;auto oldrmrw=*rmrw;
+			if (rm >= 0xc0 ) {GetEArw;lf_var2w=oldrmrw;lf_var1w=*rmrw=*earw;*earw+=oldrmrw;lf_resw=*earw;}
+			else {
+				/* register and flags only once the write has not faulted: the instruction may run again */
+				GetEAa;const auto val=LoadMw(eaa);const auto sum=(decltype(val))(val+oldrmrw);SaveMw(eaa,sum);
+				lf_var2w=oldrmrw;lf_var1w=*rmrw=val;lf_resw=sum;
+			}
 			lflags.type=t_ADDw;
 			break;
 		}

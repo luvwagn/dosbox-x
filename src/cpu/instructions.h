@@ -27,19 +27,29 @@ extern bool enable_fpu;
 	save(op1,lf_resb);								\
 	lflags.type=t_ADDb;
 
+/* ADC, SBB, INC and DEC change the flags only once the result is written:
+ * when the write takes a page fault the instruction runs again, and it must
+ * find the carry it found the first time. (The fault handler is entered
+ * with the flags worked out from the lazy flags.) */
 #define ADCB(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;								\
-	lf_var1b=load(op1);lf_var2b=op2;					\
-	lf_resb=(unsigned int)lf_var1b+(unsigned int)lf_var2b+(unsigned int)lflags.oldcf;		\
-	save(op1,lf_resb);								\
-	lflags.type=t_ADCb;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint8_t v1_=load(op1);				\
+	  const uint8_t v2_=op2;						\
+	  const uint8_t r_=(uint8_t)((unsigned int)v1_+(unsigned int)v2_+(unsigned int)cf_);	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1b=v1_;lf_var2b=v2_;lf_resb=r_;	\
+	  lflags.type=t_ADCb; }
+
 
 #define SBBB(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;									\
-	lf_var1b=load(op1);lf_var2b=op2;					\
-	lf_resb=lf_var1b-(lf_var2b+lflags.oldcf);	\
-	save(op1,lf_resb);								\
-	lflags.type=t_SBBb;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint8_t v1_=load(op1);				\
+	  const uint8_t v2_=op2;						\
+	  const uint8_t r_=(uint8_t)(v1_-(v2_+cf_));	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1b=v1_;lf_var2b=v2_;lf_resb=r_;	\
+	  lflags.type=t_SBBb; }
+
 
 #define SUBB(op1,op2,load,save)								\
 	lf_var1b=load(op1);lf_var2b=op2;					\
@@ -84,18 +94,24 @@ extern bool enable_fpu;
 	lflags.type=t_ADDw;
 
 #define ADCW(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;									\
-	lf_var1w=load(op1);lf_var2w=op2;					\
-	lf_resw=(unsigned int)lf_var1w+(unsigned int)lf_var2w+(unsigned int)lflags.oldcf;		\
-	save(op1,lf_resw);								\
-	lflags.type=t_ADCw;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint16_t v1_=load(op1);				\
+	  const uint16_t v2_=op2;						\
+	  const uint16_t r_=(uint16_t)((unsigned int)v1_+(unsigned int)v2_+(unsigned int)cf_);	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1w=v1_;lf_var2w=v2_;lf_resw=r_;	\
+	  lflags.type=t_ADCw; }
+
 
 #define SBBW(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;									\
-	lf_var1w=load(op1);lf_var2w=op2;					\
-	lf_resw=lf_var1w-(lf_var2w+lflags.oldcf);	\
-	save(op1,lf_resw);								\
-	lflags.type=t_SBBw;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint16_t v1_=load(op1);				\
+	  const uint16_t v2_=op2;						\
+	  const uint16_t r_=(uint16_t)(v1_-(v2_+cf_));	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1w=v1_;lf_var2w=v2_;lf_resw=r_;	\
+	  lflags.type=t_SBBw; }
+
 
 #define SUBW(op1,op2,load,save)								\
 	lf_var1w=load(op1);lf_var2w=op2;					\
@@ -140,18 +156,24 @@ extern bool enable_fpu;
 	lflags.type=t_ADDd;
 
 #define ADCD(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;									\
-	lf_var1d=load(op1);lf_var2d=op2;					\
-	lf_resd=lf_var1d+lf_var2d+lflags.oldcf;		\
-	save(op1,lf_resd);								\
-	lflags.type=t_ADCd;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint32_t v1_=load(op1);				\
+	  const uint32_t v2_=op2;						\
+	  const uint32_t r_=(uint32_t)((unsigned int)v1_+(unsigned int)v2_+(unsigned int)cf_);	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1d=v1_;lf_var2d=v2_;lf_resd=r_;	\
+	  lflags.type=t_ADCd; }
+
 
 #define SBBD(op1,op2,load,save)								\
-	lflags.oldcf=get_CF()!=0;									\
-	lf_var1d=load(op1);lf_var2d=op2;					\
-	lf_resd=lf_var1d-(lf_var2d+lflags.oldcf);	\
-	save(op1,lf_resd);								\
-	lflags.type=t_SBBd;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint32_t v1_=load(op1);				\
+	  const uint32_t v2_=op2;						\
+	  const uint32_t r_=(uint32_t)(v1_-(v2_+cf_));	\
+	  save(op1,r_);											\
+	  lflags.oldcf=cf_;lf_var1d=v1_;lf_var2d=v2_;lf_resd=r_;	\
+	  lflags.type=t_SBBd; }
+
 
 #define SUBD(op1,op2,load,save)								\
 	lf_var1d=load(op1);lf_var2d=op2;					\
@@ -192,40 +214,57 @@ extern bool enable_fpu;
 
 
 #define INCB(op1,load,save)									\
-	LoadCF;lf_var1b=load(op1);								\
-	lf_resb=lf_var1b+1;										\
-	save(op1,lf_resb);										\
-	lflags.type=t_INCb;										\
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint8_t v1_=load(op1);				\
+	  const uint8_t r_=(uint8_t)(v1_+1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1b=v1_;lf_resb=r_;			\
+	  lflags.type=t_INCb; }
 
 #define INCW(op1,load,save)									\
-	LoadCF;lf_var1w=load(op1);								\
-	lf_resw=lf_var1w+1;										\
-	save(op1,lf_resw);										\
-	lflags.type=t_INCw;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint16_t v1_=load(op1);				\
+	  const uint16_t r_=(uint16_t)(v1_+1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1w=v1_;lf_resw=r_;			\
+	  lflags.type=t_INCw; }
+
 
 #define INCD(op1,load,save)									\
-	LoadCF;lf_var1d=load(op1);								\
-	lf_resd=lf_var1d+1;										\
-	save(op1,lf_resd);										\
-	lflags.type=t_INCd;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint32_t v1_=load(op1);				\
+	  const uint32_t r_=(uint32_t)(v1_+1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1d=v1_;lf_resd=r_;			\
+	  lflags.type=t_INCd; }
+
 
 #define DECB(op1,load,save)									\
-	LoadCF;lf_var1b=load(op1);								\
-	lf_resb=lf_var1b-1;										\
-	save(op1,lf_resb);										\
-	lflags.type=t_DECb;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint8_t v1_=load(op1);				\
+	  const uint8_t r_=(uint8_t)(v1_-1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1b=v1_;lf_resb=r_;			\
+	  lflags.type=t_DECb; }
+
 
 #define DECW(op1,load,save)									\
-	LoadCF;lf_var1w=load(op1);								\
-	lf_resw=lf_var1w-1;										\
-	save(op1,lf_resw);										\
-	lflags.type=t_DECw;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint16_t v1_=load(op1);				\
+	  const uint16_t r_=(uint16_t)(v1_-1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1w=v1_;lf_resw=r_;			\
+	  lflags.type=t_DECw; }
+
 
 #define DECD(op1,load,save)									\
-	LoadCF;lf_var1d=load(op1);								\
-	lf_resd=lf_var1d-1;										\
-	save(op1,lf_resd);										\
-	lflags.type=t_DECd;
+	{ const bool cf_=get_CF()!=0;							\
+	  const uint32_t v1_=load(op1);				\
+	  const uint32_t r_=(uint32_t)(v1_-1);						\
+	  save(op1,r_);											\
+	  SETFLAGBIT(CF,cf_);lf_var1d=v1_;lf_resd=r_;			\
+	  lflags.type=t_DECd; }
+
 
 
 
