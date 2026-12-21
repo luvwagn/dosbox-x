@@ -49,7 +49,13 @@ extern bool do_lds_wraparound;
 extern bool enable_fpu;
 
 #define CACHE_MAXSIZE	(4096*3)
+#if defined(C_AAR)
+/* AAR: the cache plus its link page must fit one 8 MiB code region, the
+   code_limit of the host runner (code regions come in 1 MiB granules). */
+#define CACHE_TOTAL		(1024*1024*7)
+#else
 #define CACHE_TOTAL		(1024*1024*8)
+#endif
 #define CACHE_PAGES		(512)
 #define CACHE_BLOCKS	(128*1024)
 #define CACHE_ALIGN		(16)

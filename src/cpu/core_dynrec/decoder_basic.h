@@ -698,7 +698,12 @@ static void dyn_closeblock(void) {
 	dyn_fill_blocks();
 	cache_block_before_close();
 	cache_closeblock();
+#if defined(C_AAR)
+	/* AAR syncs the execute view of the block it just wrote. */
+	aarpc_code_sync(cache_rwtox(decode.block->cache.start),decode.block->cache.size);
+#else
 	cache_block_closing(decode.block->cache.start,decode.block->cache.size);
+#endif
 }
 
 

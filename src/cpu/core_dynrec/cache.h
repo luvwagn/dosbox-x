@@ -662,6 +662,9 @@ static void cache_reset(void) {
 		link_blocks[1].cache.start=cache.pos;
 		link_blocks[1].cache.xstart=(uint8_t*)cache_rwtox(link_blocks[1].cache.start);
 		dyn_return(BR_Link2,false);
+#if defined(C_AAR)
+		aarpc_code_sync(cache_rwtox(cache_code_link_blocks),PAGESIZE_TEMP);
+#endif
 		cache.free_pages=nullptr;
 		cache.last_page=nullptr;
 		cache.used_pages=nullptr;
@@ -728,6 +731,9 @@ static void cache_init(bool enable) {
 		*(void**)(&core_dynrec.runcode) = (void*)cache_rwtox(cache.pos);
 //		link_blocks[1].cache.start=cache.pos;
 		dyn_run_code();
+#if defined(C_AAR)
+		aarpc_code_sync(cache_rwtox(cache_code_link_blocks),PAGESIZE_TEMP);
+#endif
 
 		cache.free_pages=nullptr;
 		cache.last_page=nullptr;

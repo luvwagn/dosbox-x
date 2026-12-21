@@ -10,6 +10,10 @@
 
 #include <unistd.h>
 
+#if defined(C_AAR)
+#include "aar_codecache.h" /* dosbox-x-aar platform glue */
+#endif
+
 #if (C_HAVE_MPROTECT) && (C_HAVE_MACH_VM_REMAP)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -63,6 +67,26 @@ static void cache_dynamic_common_alloc(Bitu allocsz) {
     dyncore_method = DYNCOREM_RWX;
     dyncore_alloc = DYNCOREALLOC_NONE;
 
+#if defined(C_AAR)
+    /* AAR: the platform hands out code regions with separate write and
+     * execute views, which is this file's dual rw/rx method. */
+    if (cache_code_start_ptr == NULL) {
+        uint8_t *rw = NULL, *rx = NULL;
+        const int rc = aarpc_code_alloc(actualsz, &rw, &rx);
+        if (rc == 0) {
+            cache_code_start_ptr = rw;
+            if (rx != rw) {
+                cache_exec_ptr = rx;
+                dyncore_method = DYNCOREM_DUAL_RW_X;
+                dyncore_flags |= DYNCOREF_W_XOR_X;
+            }
+            dyncore_alloc = DYNCOREALLOC_AAR;
+        }
+        else {
+            E_Exit("AAR: no code region of %lu bytes for the dynamic core (AAR error %d)",(unsigned long)actualsz,rc);
+        }
+    }
+#endif
 #if defined (WIN32)
     if (cache_code_start_ptr == NULL) {
         cache_code_start_ptr=(uint8_t*)VirtualAlloc(0,actualsz,MEM_COMMIT,PAGE_EXECUTE_READWRITE);
@@ -197,6 +221,9 @@ static void cache_dynamic_common_alloc(Bitu allocsz) {
         case DYNCOREALLOC_MMAP_ANON:        LOG(LOG_MISC,LOG_DEBUG)("dyncore alloc: mmap using MAP_PRIVATE|MAP_ANONYMOUS"); break;
         case DYNCOREALLOC_MALLOC:           LOG(LOG_MISC,LOG_DEBUG)("dyncore alloc: malloc"); break;
         case DYNCOREALLOC_MEMFD:            LOG(LOG_MISC,LOG_DEBUG)("dyncore alloc: memfd"); break;
+#if defined(C_AAR)
+        case DYNCOREALLOC_AAR:              LOG(LOG_MISC,LOG_DEBUG)("dyncore alloc: AAR code region"); break;
+#endif
         default:                            LOG(LOG_MISC,LOG_DEBUG)("dyncore alloc: ?"); break;
     };
 
