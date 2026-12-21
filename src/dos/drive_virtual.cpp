@@ -262,11 +262,37 @@ static uint8_t *VFILE_ReadBuiltinFile(const char *name, uint32_t *size) {
 	return data;
 }
 
+/* Size of a built-in file beside the executable, or 0 when it is missing.
+ * Its bytes are read only when a program opens it (VFILE_LoadData). */
+static uint32_t VFILE_BuiltinFileSize(const char *name) {
+	static std::map<std::string, uint32_t> sizes;
+	std::map<std::string, uint32_t>::const_iterator it = sizes.find(name);
+	if (it != sizes.end()) return it->second;
+	std::string path = GetDOSBoxXPath(false) + "builtin" + CROSS_FILESPLIT + name;
+	struct stat st;
+	uint32_t size = 0;
+	if (stat(path.c_str(), &st) == 0 && st.st_size > 0) size = (uint32_t)st.st_size;
+	else LOG_MSG("Built-in file %s not found", path.c_str());
+	sizes[name] = size;
+	return size;
+}
+
+/* A built-in file registered without its bytes gets them here, when used. */
+static const uint8_t *VFILE_LoadData(VFILE_Block *block) {
+	if (block->data == NULL && !block->isdir && block->size > 0) {
+		uint32_t size = 0;
+		block->data = VFILE_ReadBuiltinFile(block->name, &size);
+		if (block->data != NULL && size != block->size) block->size = size;
+	}
+	return block->data;
+}
+
 void VFILE_RegisterBuiltinFileBlob(const struct BuiltinFileBlob &b, const char *dir) {
 	if (b.data == NULL) {
-		uint32_t size = 0;
-		uint8_t *data = VFILE_ReadBuiltinFile(b.recommended_file_name, &size);
-		if (data != NULL) VFILE_Register(b.recommended_file_name, data, size, dir);
+		/* Listed on Z: with its size now, read when first opened: on an
+		 * Amiga the 3.7 MB of these files took seconds to read at start-up. */
+		const uint32_t size = VFILE_BuiltinFileSize(b.recommended_file_name);
+		if (size > 0) VFILE_Register(b.recommended_file_name, NULL, size, dir);
 		return;
 	}
 	VFILE_Register(b.recommended_file_name, (uint8_t*)b.data, (uint32_t)b.length, dir);
@@ -480,6 +506,7 @@ uint32_t VFILE_GetCPIData(const char *filename, std::vector<uint8_t> &cpibuf) {
 	while (chan) {
 		if (onpos==chan->onpos && (strcmp(filename,chan->name) == 0 || strcmp(filename,chan->lname) == 0)) {
             if (chan->size>65535) return 0;
+            if (VFILE_LoadData(chan) == NULL) return 0;
             for (size_t bct=0; bct<chan->size; bct++) cpibuf.push_back(chan->data[bct]);
             return chan->size;
 		}
@@ -647,13 +674,16 @@ bool Virtual_Drive::FileOpen(DOS_File** file, const char* name, uint32_t flags) 
         }
     }
 
-    const VFILE_Block* cur_file = first_file;
+    VFILE_Block* cur_file = first_file;
     while(cur_file) {
         if(cur_file->onpos == current_lookup_onpos) {
             bool match = (strcasecmp(target_file_name.c_str(), cur_file->name) == 0) ||
                 (strcasecmp(target_file_name.c_str(), cur_file->lname) == 0);
 
             if(match) {
+                if (cur_file->data == NULL && !cur_file->isdir && cur_file->size > 0 &&
+                    VFILE_LoadData(cur_file) == NULL)
+                    return false;
                 Virtual_File* vfile = new Virtual_File(cur_file->data, cur_file->size);
                 vfile->SetName(cur_file->name);
                 vfile->flags = flags;
