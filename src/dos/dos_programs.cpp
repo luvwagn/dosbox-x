@@ -1480,6 +1480,15 @@ public:
 #else
             bool is_physfs = false;
 #endif
+#if defined(DOSBOX_AAR_IMAGE)
+            /* On AmigaDOS "DH1:Games" is a volume path: an archive only when the part before */
+            /* the colon is a file. */
+            if (is_physfs) {
+                struct stat archive;
+                const std::string before = temp_line.substr(0, temp_line.find(':', 2));
+                if (stat(before.c_str(), &archive) != 0 || !S_ISREG(archive.st_mode)) is_physfs = false;
+            }
+#endif
             struct stat test;
             //Win32 : strip tailing backslashes
             //os2: some special drive check
