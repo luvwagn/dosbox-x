@@ -275,6 +275,7 @@ static uint32_t drc_inline_flags_sig=0;
 
 // move a 32bit constant value into dest_reg
 static void gen_mov_dword_to_reg_imm(HostReg dest_reg,uint32_t imm) {
+	DRC_HF_KEEP_BEGIN;
 #if C_TARGETCPU == ARMV7LE
 	uint32_t scale;
 
@@ -337,6 +338,7 @@ static void gen_mov_dword_to_reg_imm(HostReg dest_reg,uint32_t imm) {
 		}
 	}
 #endif
+	DRC_HF_KEEP_END;
 }
 
 // helper function
@@ -1104,6 +1106,90 @@ static bool gen_inline_flags_dop(Bitu flags_type) {
 	return true;
 }
 
+// The x86 carry flag as 0 or 1 in temp1, worked out at translation time from
+// what is known: the host's flags when they are still those of the last inline
+// operation, otherwise the lazy flags type known_type. Uses a3. Returns false
+// (and emits nothing) when neither tells.
+#if C_TARGETCPU == ARMV7LE
+static bool gen_known_carry_to_temp1(Bitu known_type) {
+	intptr_t off;
+	uint32_t shift;
+	bool discard;
+
+	if (!drc_lflags_offset(&off)) return false;
+	if (drc_hf_pos==cache.pos) {
+		int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
+		if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
+		if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+		if (hk==DRC_IF_ADD || hk==DRC_IF_SUB) {
+			// after an addition the host's C is the carry, after a subtraction "no borrow"
+			cache_addd( MOV_IMM(temp1, 0, 0) );      // mov temp1, #0
+			cache_addd( (MOV_IMM(temp1, 1, 0) & 0x0fffffffu) | (hk==DRC_IF_ADD ? 0x20000000u : 0x30000000u) );      // movcs/movcc temp1, #1
+			return true;
+		}
+	}
+	const int kind=drc_inline_flags_kind(known_type,&shift,&discard);
+	if (known_type>=t_INCb && known_type<=t_DECd) {
+		// INC and DEC left it in the flags register
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, offsetof(CPU_Regs,flags)) );      // ldr temp1, [FC_REGS_ADDR, #flags]
+		cache_addd( AND_IMM(temp1, temp1, 1, 0) );      // and temp1, temp1, #1
+	} else if (kind==DRC_IF_LOGIC) {
+		cache_addd( MOV_IMM(temp1, 0, 0) );      // mov temp1, #0
+	} else if (kind==DRC_IF_ADD || kind==DRC_IF_SUB) {
+		// carry of an addition: result < first operand; borrow of a subtraction: first < second
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, off+(kind==DRC_IF_ADD ? offsetof(LazyFlags,res) : offsetof(LazyFlags,var1))) );
+		cache_addd( LDR_IMM(HOST_a3, FC_REGS_ADDR, off+(kind==DRC_IF_ADD ? offsetof(LazyFlags,var1) : offsetof(LazyFlags,var2))) );
+		if (shift) cache_addd( MOV_REG_LSL_IMM(temp1, temp1, shift) );      // mov temp1, temp1, lsl #shift
+		cache_addd( 0xe1500000u + (temp1 << 16) + HOST_a3 + (shift << 7) );      // cmp temp1, a3, lsl #shift
+		cache_addd( MOV_IMM(temp1, 0, 0) );      // mov temp1, #0
+		cache_addd( (MOV_IMM(temp1, 1, 0) & 0x0fffffffu) | 0x30000000u );      // movcc temp1, #1
+	} else if (known_type==t_ADCd) {
+		// result < first operand, or equal to it with a carry coming in
+		cache_addd( LDR_IMM(HOST_a3, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1)) );
+		cache_addd( 0xe1500000u + (HOST_a3 << 16) + temp1 );      // cmp a3, temp1
+		cache_addd( LDRB_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,oldcf)) );      // ldrb temp1, [FC_REGS_ADDR, #lflags.oldcf]
+		cache_addd( (MOV_IMM(temp1, 0, 0) & 0x0fffffffu) | 0x80000000u );      // movhi temp1, #0
+		cache_addd( (MOV_IMM(temp1, 1, 0) & 0x0fffffffu) | 0x30000000u );      // movcc temp1, #1
+	} else {
+		return false;
+	}
+	return true;
+}
+
+// 32-bit ADC or SBB of FC_OP1 and FC_OP2 into FC_RETOP with its lazy flags,
+// when the carry is known (gen_known_carry_to_temp1); returns false and emits
+// nothing otherwise. *op_at is where, in bytes from the start, the part
+// begins that shrinks to the plain operation when the flags are not needed:
+//   <carry into temp1>
+//   cmp temp1, #1 (ADC: host C = carry) or rsbs a3, temp1, #0 (SBB: host C = no borrow)
+//   str a1, lflags.var1; str a2, lflags.var2; strb temp1, lflags.oldcf
+//   adcs/sbcs a1, a1, a2; str a1, lflags.res; mov temp1, #type; str temp1, lflags.type
+static bool gen_inline_flags_adc(Bitu flags_type,Bitu known_type,uint32_t *op_at) {
+	intptr_t off;
+	const uint8_t *start=cache.pos;
+
+	if (flags_type!=t_ADCd && flags_type!=t_SBBd) return false;
+	if (!drc_inline_flags_offset(&off)) return false;
+	if (!gen_known_carry_to_temp1(known_type)) return false;
+	if (flags_type==t_ADCd) cache_addd( CMP_IMM(temp1, 1, 0) );      // cmp temp1, #1
+	else cache_addd( RSB_IMM(HOST_a3, temp1, 0, 0) | 0x00100000u );      // rsbs a3, temp1, #0
+	*op_at=(uint32_t)(cache.pos-start);
+	cache_addd( STR_IMM(HOST_a1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1)) );      // str a1, [FC_REGS_ADDR, #lflags.var1]
+	cache_addd( STR_IMM(HOST_a2, FC_REGS_ADDR, off+offsetof(LazyFlags,var2)) );      // str a2, [FC_REGS_ADDR, #lflags.var2]
+	cache_addd( STRB_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,oldcf)) );      // strb temp1, [FC_REGS_ADDR, #lflags.oldcf]
+	cache_addd( (flags_type==t_ADCd ? 0xe0b00000u : 0xe0d00000u) + (FC_RETOP << 12) + (HOST_a1 << 16) + HOST_a2 );      // adcs/sbcs FC_RETOP, a1, a2
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );      // str FC_RETOP, [FC_REGS_ADDR, #lflags.res]
+	cache_addd( MOV_IMM(temp1, flags_type, 0) );      // mov temp1, #flags_type
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // str temp1, [FC_REGS_ADDR, #lflags.type]
+	drc_hf_pos=cache.pos;
+	drc_hf_type=flags_type;
+	return true;
+}
+#else
+static bool gen_inline_flags_adc(Bitu,Bitu,uint32_t *) { return false; }
+#endif
+
 // 32-bit INC or DEC of FC_OP1 into FC_RETOP with its lazy flags. These keep
 // the carry flag, so it first has to be in the flags register:
 // - known_type (the lazy flags type before this instruction, 0 when not
@@ -1125,8 +1211,21 @@ template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const 
 	if (flags_type!=t_INCd && flags_type!=t_DECd) return false;
 	if (!drc_inline_flags_offset(&off)) return false;
 	const int kind=drc_inline_flags_kind(known_type,&shift,&discard);
+	int hk=DRC_IF_NONE;
+	if (drc_hf_pos==cache.pos) {
+		uint32_t hshift;
+		hk=drc_inline_flags_kind(drc_hf_type,&hshift,&discard);
+		if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
+		if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+	}
 	if (known_type>=t_INCb && known_type<=t_DECd) {
 		// CF is in the flags register
+	} else if (hk==DRC_IF_ADD || hk==DRC_IF_SUB) {
+		// the host's C is the carry (after an addition) or "no borrow"
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, fo) );      // ldr temp1, [FC_REGS_ADDR, #flags]
+		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );      // bic temp1, temp1, #1
+		cache_addd( (ORR_IMM(temp1, temp1, 1, 0) & 0x0fffffffu) | (hk==DRC_IF_ADD ? 0x20000000u : 0x30000000u) );      // orrcs/orrcc temp1, temp1, #1
+		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, fo) );      // str temp1, [FC_REGS_ADDR, #flags]
 	} else if (kind==DRC_IF_LOGIC) {
 		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, fo) );      // ldr temp1, [FC_REGS_ADDR, #flags]
 		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );      // bic temp1, temp1, #1
@@ -1141,6 +1240,11 @@ template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const 
 		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );      // bic temp1, temp1, #1
 		cache_addd( (ORR_IMM(temp1, temp1, 1, 0) & 0x0fffffffu) | 0x30000000u );      // orrcc temp1, temp1, #1
 		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, fo) );      // str temp1, [FC_REGS_ADDR, #flags]
+	} else if (gen_known_carry_to_temp1(known_type)) {
+		cache_addd( LDR_IMM(HOST_a3, FC_REGS_ADDR, fo) );      // ldr a3, [FC_REGS_ADDR, #flags]
+		cache_addd( BIC_IMM(HOST_a3, HOST_a3, 1, 0) );      // bic a3, a3, #1
+		cache_addd( ORR_REG_LSL_IMM(HOST_a3, HOST_a3, temp1, 0) );      // orr a3, a3, temp1
+		cache_addd( STR_IMM(HOST_a3, FC_REGS_ADDR, fo) );      // str a3, [FC_REGS_ADDR, #flags]
 	} else {
 		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // ldr temp1, [FC_REGS_ADDR, #lflags.type]
 		cache_addd( CMP_IMM(temp1, t_UNKNOWN, 0) );      // cmp temp1, #t_UNKNOWN
@@ -1182,7 +1286,10 @@ static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
 	bool discard;
 
 	if (drc_hf_pos!=cache.pos) return 0;
-	switch (drc_inline_flags_kind(drc_hf_type,&shift,&discard)) {
+	int hk=drc_inline_flags_kind(drc_hf_type,&shift,&discard);
+	if (drc_hf_type==t_ADCd) hk=DRC_IF_ADD;
+	if (drc_hf_type==t_SBBd) hk=DRC_IF_SUB;
+	switch (hk) {
 		case DRC_IF_ADD: cond=after_add[x86cond&15]; break;
 		case DRC_IF_SUB: cond=after_sub[x86cond&15]; break;
 		case DRC_IF_LOGIC: cond=after_logic[x86cond&15]; break;
@@ -1200,10 +1307,18 @@ static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 #if C_TARGETCPU == ARMV7LE
+	if ((flags_type>>8) && ((flags_type&0xff)==t_ADCd || (flags_type&0xff)==t_SBBd)) {
+		// gen_inline_flags_adc: bits 8-15 its length in words, bits 16-23 the
+		// offset in words of the part that becomes the operation alone
+		const uint32_t len=(uint32_t)((flags_type>>8)&0xff)*4, at=(uint32_t)((flags_type>>16)&0xff)*4;
+		*(uint32_t*)(pos+at)=*(uint32_t*)(pos+at+12) & ~0x00100000u;	// adc/sbc FC_RETOP, a1, a2
+		*(uint32_t*)(pos+at+4)=B_FWD(len-at-4-8);
+		return;
+	}
 	if ((flags_type>>8) && ((flags_type&0xff)==t_INCd || (flags_type&0xff)==t_DECd)) {
 		// gen_inline_flags_incdec, (flags_type>>8) words long: only the
 		// addition, which is the fourth instruction from the end, is needed
-		const uint32_t len=(uint32_t)(flags_type>>8)*4;
+		const uint32_t len=(uint32_t)((flags_type>>8)&0xff)*4;
 		*(uint32_t*)pos=*(uint32_t*)(pos+len-16) & ~0x00100000u;		// add/sub FC_RETOP, a1, #1
 		*(uint32_t*)(pos+4)=B_FWD(len-4-8);
 		return;
@@ -1522,17 +1637,21 @@ static void gen_mov_regval16_to_reg(HostReg dest_reg,Bitu index) {
 
 // mov 32bit value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (index modulo 4 must be zero)
 static void gen_mov_regval32_to_reg(HostReg dest_reg,Bitu index) {
+	DRC_HF_KEEP_BEGIN;
 	cache_addd( LDR_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldr dest_reg, [FC_REGS_ADDR, #index]
+	DRC_HF_KEEP_END;
 }
 
 // move a 32bit (dword==true) or 16bit (dword==false) value from cpu_regs[index] into dest_reg using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
 // 16bit moves may destroy the upper 16bit of the destination register
 static void gen_mov_regword_to_reg(HostReg dest_reg,Bitu index,bool dword) {
+	DRC_HF_KEEP_BEGIN;
 	if (dword) {
 		cache_addd( LDR_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldr dest_reg, [FC_REGS_ADDR, #index]
 	} else {
 		cache_addd( LDRH_IMM(dest_reg, FC_REGS_ADDR, index) );      // ldrh dest_reg, [FC_REGS_ADDR, #index]
 	}
+	DRC_HF_KEEP_END;
 }
 
 // move an 8bit value from cpu_regs[index]  into dest_reg using FC_REGS_ADDR

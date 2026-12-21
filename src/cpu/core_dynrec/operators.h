@@ -425,6 +425,20 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(uint32_t op1,uint32_t op2) {
 }
 
 
+// 32-bit ADC/SBB inline where the backend can and the carry is known; the
+// length of the sequence and where the operation is go into the queued entry
+#if defined(DRC_INLINE_LAZY_FLAGS) && defined(DRC_FLAGS_INVALIDATION)
+# define DRC_INLINE_ADC_OR_CALL(type,func) do { \
+		const uint8_t *seq_start=cache.pos; \
+		uint32_t op_at=0; \
+		if (gen_inline_flags_adc(type,drc_known_type,&op_at)) \
+			mf_functions[mf_functions_num-1].ftype|=((Bitu)((cache.pos-seq_start)/4)<<8)|((Bitu)(op_at/4)<<16); \
+		else gen_call_function_raw(func); \
+	} while (0)
+#else
+# define DRC_INLINE_ADC_OR_CALL(type,func) gen_call_function_raw(func)
+#endif
+
 // the operation with its lazy flags stored inline where the backend can
 #ifdef DRC_INLINE_LAZY_FLAGS
 # define DRC_INLINE_FLAGS_OR_CALL(type,func) do { if (!gen_inline_flags_dop(type)) gen_call_function_raw(func); } while (0)
@@ -487,7 +501,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_adc_dword_simple,t_ADCd);
-				gen_call_function_raw(dynrec_adc_dword);
+				DRC_INLINE_ADC_OR_CALL(t_ADCd,dynrec_adc_dword);
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_dword_simple,t_SUBd);
@@ -496,7 +510,7 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_sbb_dword_simple,t_SBBd);
-				gen_call_function_raw(dynrec_sbb_dword);
+				DRC_INLINE_ADC_OR_CALL(t_SBBd,dynrec_sbb_dword);
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_dword_simple,t_CMPd);
