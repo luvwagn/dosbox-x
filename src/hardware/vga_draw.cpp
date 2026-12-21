@@ -70,6 +70,18 @@ void OUTPUT_Metal_CheckSourceResolution();
 /* do not issue CPU-side I/O here -- this code emulates functions that the GDC itself carries out, not on the CPU */
 #include "cpu_io_is_forbidden.h"
 
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+static inline void AARPROF_RenderLine(const void *line) {
+    const uint64_t t = aarprof_begin();
+    RENDER_DrawLine(line);
+    aarprof_end(AARPROF_RENDER, t);
+}
+#define RENDER_DRAWLINE_PROF AARPROF_RenderLine
+#else
+#define RENDER_DRAWLINE_PROF RENDER_DrawLine
+#endif
+
 static constexpr unsigned int MCH_RAW_SNAPSHOT = 0xFFFF;
 
 bool ega200 = false;
@@ -4020,7 +4032,7 @@ again:
                     memxor_greendotted_16bpp((uint16_t*)TempLine,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
                 vga_3da_polled = false;
             }
-            RENDER_DrawLine(TempLine);
+            RENDER_DRAWLINE_PROF(TempLine);
         } else {
             if ((CaptureState & CAPTURE_RAWIMAGE) && VGA_DrawRawLine && rawshot.capturing) {
                 if (rawshot.render_y < rawshot.image_height && rawshot.image != NULL) {
@@ -4078,7 +4090,7 @@ again:
                 }
             }
 
-            RENDER_DrawLine(data);
+            RENDER_DRAWLINE_PROF(data);
         }
     }
 
@@ -4152,7 +4164,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
     if (!skiprender) {
         if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga)) {
             memset(TempLine, 0, TempLineSize);
-            RENDER_DrawLine(TempLine);
+            RENDER_DRAWLINE_PROF(TempLine);
         } else {
             Bitu address = vga.draw.address;
             if (machine != MCH_EGA) {
@@ -4180,7 +4192,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
             uint8_t * data=VGA_DrawLine(address, vga.draw.address_line ); 
             if (video_debug_overlay && vga.draw.width < render.src.width) VGA_DrawDebugLine(data+(vga.draw.width*((vga.draw.bpp+7u)>>3u)),render.src.width-vga.draw.width);
 
-            RENDER_DrawLine(data);
+            RENDER_DRAWLINE_PROF(data);
         }
     }
 
@@ -4509,7 +4521,7 @@ void VGA_DebugOverlay() {
     if (vga.draw.lines_done < vga.draw.lines_total) return;
 
     for (unsigned int y=0;y < VGA_debug_screen_h && render.scale.inLine < render.src.height;y++)
-        RENDER_DrawLine(VGA_debug_screen+(y*VGA_debug_screen_stride));
+        RENDER_DRAWLINE_PROF(VGA_debug_screen+(y*VGA_debug_screen_stride));
 }
 
 EGAMonitorMode egaMonitorMode(void);

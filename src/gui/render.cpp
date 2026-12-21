@@ -27,6 +27,17 @@
 #include "logging.h"
 #include "video.h"
 #include "render.h"
+
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+static inline void AARPROF_GFX_EndUpdate(const uint16_t *changed) {
+    const uint64_t t = aarprof_begin();
+    GFX_EndUpdate(changed);
+    aarprof_end(AARPROF_PRESENT, t);
+}
+#else
+#define AARPROF_GFX_EndUpdate GFX_EndUpdate
+#endif
 #include "setup.h"
 #include "control.h"
 #include "mapper.h"
@@ -451,7 +462,7 @@ bool RENDER_StartUpdate(void) {
 
 static void RENDER_Halt( void ) {
     RENDER_DrawLine = RENDER_EmptyLineHandler;
-    GFX_EndUpdate(nullptr);
+    AARPROF_GFX_EndUpdate(nullptr);
     render.updating=false;
     render.active=false;
 }
@@ -485,7 +496,7 @@ void RENDER_EndUpdate( bool abort ) {
 
     RENDER_DrawLine = RENDER_EmptyLineHandler;
     if (render.disablerender) {
-        GFX_EndUpdate(nullptr);
+        AARPROF_GFX_EndUpdate(nullptr);
     }
     else {
         if (GCC_UNLIKELY(CaptureState & (CAPTURE_IMAGE|CAPTURE_VIDEO))) {
@@ -507,7 +518,7 @@ void RENDER_EndUpdate( bool abort ) {
                 flags, fps, (uint8_t*)scalerSourceCacheBuffer, (uint8_t*)&render.pal.rgb );
         }
         if ( render.scale.outWrite) {
-            GFX_EndUpdate( abort? NULL : Scaler_ChangedLines );
+            AARPROF_GFX_EndUpdate( abort? NULL : Scaler_ChangedLines );
             render.frameskip.hadSkip[render.frameskip.index] = 0;
         } else {
 #if 0
@@ -519,7 +530,7 @@ void RENDER_EndUpdate( bool abort ) {
 #endif
             // Force output to update the screen even if nothing changed...
             // works only with Direct3D output (GFX_StartUpdate() was probably not even called)
-            if (RENDER_GetForceUpdate()) GFX_EndUpdate(nullptr);
+            if (RENDER_GetForceUpdate()) AARPROF_GFX_EndUpdate(nullptr);
         }
     }
     render.frameskip.index = (render.frameskip.index + 1) & (RENDER_SKIP_CACHE - 1);
@@ -1097,7 +1108,7 @@ void RENDER_CallBack( GFX_CallBackFunctions_t function ) {
         render.scale.clearCache = true;
         return;
     } else if ( function == GFX_CallBackReset) {
-        GFX_EndUpdate(nullptr);
+        AARPROF_GFX_EndUpdate(nullptr);
         RENDER_Reset();
     } else {
         E_Exit("Unhandled GFX_CallBackReset %d", function );
@@ -1795,7 +1806,7 @@ private:
 		// reset screen
 		if (render.aspect==ASPECT_FALSE) {
 			render.scale.clearCache = true;
-			if( render.scale.outWrite ) { GFX_EndUpdate(NULL); }
+			if( render.scale.outWrite ) { AARPROF_GFX_EndUpdate(NULL); }
 			RENDER_SetSize( render.src.width, render.src.height, render.src.bpp, render.src.fps, render.src.scrn_ratio );
 		} else
 			GFX_ResetScreen();

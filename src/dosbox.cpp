@@ -430,6 +430,15 @@ extern bool DOSBox_Paused(), isDBCSCP(), InitCodePage();
 //For trying other delays
 #define wrap_delay(a) SDL_Delay(a)
 
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+#define AARPROF_BEGIN(t) uint64_t t = aarprof_begin()
+#define AARPROF_END(sec, t) aarprof_end(sec, t)
+#else
+#define AARPROF_BEGIN(t) do { } while (0)
+#define AARPROF_END(sec, t) do { } while (0)
+#endif
+
 static Uint32 SDL_ticks_last = 0,SDL_ticks_next = 0;
 
 static Bitu Normal_Loop(void) {
@@ -472,13 +481,20 @@ static Bitu Normal_Loop(void) {
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
             dosbox_agent::AGENT_BridgePump();
 #endif
-            if (PIC_RunQueue()) {
+            AARPROF_BEGIN(aarprof_pic);
+            const bool pic_more = PIC_RunQueue();
+            AARPROF_END(AARPROF_PIC, aarprof_pic);
+            if (pic_more) {
                 /* now is the time to check for the NMI (Non-maskable interrupt) */
                 CPU_Check_NMI();
 
                 saved_allow = dosbox_allow_nonrecursive_page_fault;
                 dosbox_allow_nonrecursive_page_fault = true;
-                ret = (*cpudecoder)();
+                {
+                    AARPROF_BEGIN(aarprof_t);
+                    ret = (*cpudecoder)();
+                    AARPROF_END(AARPROF_CPU, aarprof_t);
+                }
                 dosbox_allow_nonrecursive_page_fault = saved_allow;
 
                 if (GCC_UNLIKELY(ret<0))
@@ -493,7 +509,13 @@ static Bitu Normal_Loop(void) {
                     last_callback = (unsigned int)ret;
 
                     dosbox_allow_nonrecursive_page_fault = false;
+#ifdef C_AAR
+                    const uint64_t aarprof_cb = aarprof_begin();
                     Bitu blah = (*CallBack_Handlers[ret])();
+                    aarprof_end_callback((unsigned)ret, aarprof_cb);
+#else
+                    Bitu blah = (*CallBack_Handlers[ret])();
+#endif
                     dosbox_allow_nonrecursive_page_fault = saved_allow;
 
                     last_callback = p_last_callback;
@@ -518,12 +540,20 @@ static Bitu Normal_Loop(void) {
                     return 0;
 #endif
             } else {
-                GFX_Events();
+                {
+                    AARPROF_BEGIN(aarprof_ev);
+                    GFX_Events();
+                    AARPROF_END(AARPROF_EVENTS, aarprof_ev);
+                }
                 if (DOSBox_Paused() == false && ticksRemain > 0) {
+                    AARPROF_BEGIN(aarprof_tick);
                     TIMER_AddTick();
+                    AARPROF_END(AARPROF_TICK, aarprof_tick);
                     ticksRemain--;
                 } else {
+                    AARPROF_BEGIN(aarprof_sl);
                     increaseticks();
+                    AARPROF_END(AARPROF_SLEEP, aarprof_sl);
                     return 0;
                 }
             }
