@@ -401,6 +401,54 @@ static void dyn_lea(void) {
 }
 
 
+// PUSH and POP of a dword. With the inline TLB access (DRC_INLINE_TLB) and a
+// 32-bit stack (cpu.stack.notmask is 0, tested when the code runs) the new
+// ESP, the memory access and the store of ESP are generated inline: these are
+// among the most frequent instructions of 32-bit programs. A 16-bit stack
+// takes the call, as does every backend without the inline access.
+// dyn_push_dword_gen: the value is in FC_OP1; dyn_pop_dword_gen: the value
+// ends up in FC_RETOP. FC_ADDR and the temporary registers are overwritten.
+#ifdef DRC_INLINE_TLB
+static void dyn_push_dword_gen(void) {
+	gen_mov_word_to_reg(temp1,&cpu.stack.notmask,true);
+	cache_addd( CMP_IMM(temp1, 0, 0) );      // cmp temp1, #0
+	cache_addd( 0x1a000000u );      // bne slow
+	const DRC_PTR_SIZE_IM to_slow=(DRC_PTR_SIZE_IM)cache.pos-4;
+	MOV_REG_WORD32_TO_HOST_REG(temp3,DRC_REG_ESP);
+	cache_addd( SUB_IMM(temp3, temp3, 4, 0) );      // sub temp3, temp3, #4
+	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,DRC_SEG_SS);
+	cache_addd( ADD_REG_LSL_IMM(FC_ADDR, FC_ADDR, temp3, 0) );      // add FC_ADDR, FC_ADDR, temp3
+	dyn_write_word(FC_ADDR,FC_OP1,true);	// leaves through the exception exit on a fault, ESP unchanged
+	MOV_REG_WORD32_FROM_HOST_REG(temp3,DRC_REG_ESP);
+	cache_addd( B_FWD(0) );      // b done
+	const DRC_PTR_SIZE_IM to_done=(DRC_PTR_SIZE_IM)cache.pos-4;
+	gen_fill_branch(to_slow);
+	gen_call_function_raw(dynrec_push_dword);
+	gen_fill_branch(to_done);
+}
+
+static void dyn_pop_dword_gen(void) {
+	gen_mov_word_to_reg(temp1,&cpu.stack.notmask,true);
+	cache_addd( CMP_IMM(temp1, 0, 0) );      // cmp temp1, #0
+	cache_addd( 0x1a000000u );      // bne slow
+	const DRC_PTR_SIZE_IM to_slow=(DRC_PTR_SIZE_IM)cache.pos-4;
+	MOV_REG_WORD32_TO_HOST_REG(temp3,DRC_REG_ESP);
+	MOV_SEG_PHYS_TO_HOST_REG(FC_ADDR,DRC_SEG_SS);
+	cache_addd( ADD_REG_LSL_IMM(FC_ADDR, FC_ADDR, temp3, 0) );      // add FC_ADDR, FC_ADDR, temp3
+	dyn_read_word(FC_ADDR,FC_RETOP,true);
+	cache_addd( ADD_IMM(temp3, temp3, 4, 0) );      // add temp3, temp3, #4
+	MOV_REG_WORD32_FROM_HOST_REG(temp3,DRC_REG_ESP);
+	cache_addd( B_FWD(0) );      // b done
+	const DRC_PTR_SIZE_IM to_done=(DRC_PTR_SIZE_IM)cache.pos-4;
+	gen_fill_branch(to_slow);
+	gen_call_function_raw(dynrec_pop_dword);
+	gen_fill_branch(to_done);
+}
+#else
+static void dyn_push_dword_gen(void) { gen_call_function_raw(dynrec_push_dword); }
+static void dyn_pop_dword_gen(void) { gen_call_function_raw(dynrec_pop_dword); }
+#endif
+
 static void dyn_push_seg(uint8_t seg) {
 	MOV_SEG_VAL_TO_HOST_REG(FC_OP1,seg);
 	if (decode.big_op) {
@@ -418,26 +466,26 @@ static void dyn_pop_seg(uint8_t seg) {
 
 static void dyn_push_reg(uint8_t reg) {
 	MOV_REG_WORD_TO_HOST_REG(FC_OP1,reg,decode.big_op);
-	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
+	if (decode.big_op) dyn_push_dword_gen();
 	else gen_call_function_raw(dynrec_push_word);
 }
 
 static void dyn_pop_reg(uint8_t reg) {
-	if (decode.big_op) gen_call_function_raw(dynrec_pop_dword);
+	if (decode.big_op) dyn_pop_dword_gen();
 	else gen_call_function_raw(dynrec_pop_word);
 	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,reg,decode.big_op);
 }
 
 static void dyn_push_byte_imm(int8_t imm) {
 	gen_mov_dword_to_reg_imm(FC_OP1,(uint32_t)imm);
-	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
+	if (decode.big_op) dyn_push_dword_gen();
 	else gen_call_function_raw(dynrec_push_word);
 }
 
 static void dyn_push_word_imm(uint32_t imm) {
 	if (decode.big_op) {
 		gen_mov_dword_to_reg_imm(FC_OP1,imm);
-		gen_call_function_raw(dynrec_push_dword);
+		dyn_push_dword_gen();
 	} else {
 		gen_mov_word_to_reg_imm(FC_OP1,(uint16_t)imm);
 		gen_call_function_raw(dynrec_push_word);
@@ -1220,7 +1268,7 @@ static void dyn_loop(LoopTypes type) {
 static void dyn_ret_near(uint16_t bytes) {
 	dyn_reduce_cycles();
 
-	if (decode.big_op) gen_call_function_raw(dynrec_pop_dword);
+	if (decode.big_op) dyn_pop_dword_gen();
 	else {
 		gen_call_function_raw(dynrec_pop_word);
 		gen_extend_word(false,FC_RETOP);
@@ -1237,7 +1285,7 @@ static void dyn_call_near_imm(void) {
 	if (decode.big_op) imm=(int32_t)decode_fetchd();
 	else imm=(int16_t)decode_fetchw();
 	dyn_set_eip_end(FC_OP1);
-	if (decode.big_op) gen_call_function_raw(dynrec_push_dword);
+	if (decode.big_op) dyn_push_dword_gen();
 	else gen_call_function_raw(dynrec_push_word);
 
 	dyn_set_eip_end(FC_OP1,imm);
