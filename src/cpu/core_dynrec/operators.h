@@ -33,8 +33,30 @@ static uint8_t DRC_CALL_CONV dynrec_add_byte_simple(uint8_t op1,uint8_t op2) {
 }
 
 static uint8_t DRC_CALL_CONV dynrec_adc_byte(uint8_t op1,uint8_t op2) DRC_FC;
+// The carry flag for the helpers below. The lazy flag types that 32-bit code
+// leaves behind most often are answered here; get_CF() has the rest. (ADC and
+// SBB chains and INC/DEC in loops ask for the carry on every instruction.)
+static INLINE uint32_t drc_get_CF(void) {
+	switch (lflags.type) {
+	case t_UNKNOWN:
+	case t_INCb: case t_INCw: case t_INCd:
+	case t_DECb: case t_DECw: case t_DECd:
+		return GETFLAG(CF);
+	case t_ADDd:
+		return (lf_resd<lf_var1d);
+	case t_ADCd:
+		return (lf_resd < lf_var1d) || (lflags.oldcf && (lf_resd == lf_var1d));
+	case t_SUBd:
+	case t_CMPd:
+		return (lf_var1d<lf_var2d);
+	default:
+		return get_CF();
+	}
+}
+
+
 static uint8_t DRC_CALL_CONV dynrec_adc_byte(uint8_t op1,uint8_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1b=op1;
 	lf_var2b=op2;
 	lf_resb=(uint8_t)(lf_var1b+lf_var2b+lflags.oldcf);
@@ -44,7 +66,7 @@ static uint8_t DRC_CALL_CONV dynrec_adc_byte(uint8_t op1,uint8_t op2) {
 
 static uint8_t DRC_CALL_CONV dynrec_adc_byte_simple(uint8_t op1,uint8_t op2) DRC_FC;
 static uint8_t DRC_CALL_CONV dynrec_adc_byte_simple(uint8_t op1,uint8_t op2) {
-	return (uint8_t)(op1+op2+(Bitu)(get_CF()!=0));
+	return (uint8_t)(op1+op2+(Bitu)(drc_get_CF()!=0));
 }
 
 static uint8_t DRC_CALL_CONV dynrec_sub_byte(uint8_t op1,uint8_t op2) DRC_FC;
@@ -63,7 +85,7 @@ static uint8_t DRC_CALL_CONV dynrec_sub_byte_simple(uint8_t op1,uint8_t op2) {
 
 static uint8_t DRC_CALL_CONV dynrec_sbb_byte(uint8_t op1,uint8_t op2) DRC_FC;
 static uint8_t DRC_CALL_CONV dynrec_sbb_byte(uint8_t op1,uint8_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1b=op1;
 	lf_var2b=op2;
 	lf_resb=(uint8_t)(lf_var1b-(lf_var2b+lflags.oldcf));
@@ -73,7 +95,7 @@ static uint8_t DRC_CALL_CONV dynrec_sbb_byte(uint8_t op1,uint8_t op2) {
 
 static uint8_t DRC_CALL_CONV dynrec_sbb_byte_simple(uint8_t op1,uint8_t op2) DRC_FC;
 static uint8_t DRC_CALL_CONV dynrec_sbb_byte_simple(uint8_t op1,uint8_t op2) {
-	return (uint8_t)(op1-(op2+(Bitu)(get_CF()!=0)));
+	return (uint8_t)(op1-(op2+(Bitu)(drc_get_CF()!=0)));
 }
 
 static void DRC_CALL_CONV dynrec_cmp_byte(uint8_t op1,uint8_t op2) DRC_FC;
@@ -162,7 +184,7 @@ static uint16_t DRC_CALL_CONV dynrec_add_word_simple(uint16_t op1,uint16_t op2) 
 
 static uint16_t DRC_CALL_CONV dynrec_adc_word(uint16_t op1,uint16_t op2) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_adc_word(uint16_t op1,uint16_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1w=op1;
 	lf_var2w=op2;
 	lf_resw=(uint16_t)(lf_var1w+lf_var2w+lflags.oldcf);
@@ -172,7 +194,7 @@ static uint16_t DRC_CALL_CONV dynrec_adc_word(uint16_t op1,uint16_t op2) {
 
 static uint16_t DRC_CALL_CONV dynrec_adc_word_simple(uint16_t op1,uint16_t op2) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_adc_word_simple(uint16_t op1,uint16_t op2) {
-	return (uint16_t)(op1+op2+(Bitu)(get_CF()!=0));
+	return (uint16_t)(op1+op2+(Bitu)(drc_get_CF()!=0));
 }
 
 static uint16_t DRC_CALL_CONV dynrec_sub_word(uint16_t op1,uint16_t op2) DRC_FC;
@@ -191,7 +213,7 @@ static uint16_t DRC_CALL_CONV dynrec_sub_word_simple(uint16_t op1,uint16_t op2) 
 
 static uint16_t DRC_CALL_CONV dynrec_sbb_word(uint16_t op1,uint16_t op2) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_sbb_word(uint16_t op1,uint16_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1w=op1;
 	lf_var2w=op2;
 	lf_resw=(uint16_t)(lf_var1w-(lf_var2w+lflags.oldcf));
@@ -201,7 +223,7 @@ static uint16_t DRC_CALL_CONV dynrec_sbb_word(uint16_t op1,uint16_t op2) {
 
 static uint16_t DRC_CALL_CONV dynrec_sbb_word_simple(uint16_t op1,uint16_t op2) DRC_FC;
 static uint16_t DRC_CALL_CONV dynrec_sbb_word_simple(uint16_t op1,uint16_t op2) {
-	return (uint16_t)(op1-(op2+(Bitu)(get_CF()!=0)));
+	return (uint16_t)(op1-(op2+(Bitu)(drc_get_CF()!=0)));
 }
 
 static void DRC_CALL_CONV dynrec_cmp_word(uint16_t op1,uint16_t op2) DRC_FC;
@@ -290,7 +312,7 @@ static uint32_t DRC_CALL_CONV dynrec_add_dword_simple(uint32_t op1,uint32_t op2)
 
 static uint32_t DRC_CALL_CONV dynrec_adc_dword(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_adc_dword(uint32_t op1,uint32_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1d=op1;
 	lf_var2d=op2;
 	lf_resd=lf_var1d+lf_var2d+lflags.oldcf;
@@ -300,7 +322,7 @@ static uint32_t DRC_CALL_CONV dynrec_adc_dword(uint32_t op1,uint32_t op2) {
 
 static uint32_t DRC_CALL_CONV dynrec_adc_dword_simple(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_adc_dword_simple(uint32_t op1,uint32_t op2) {
-	return op1+op2+(Bitu)(get_CF()!=0);
+	return op1+op2+(Bitu)(drc_get_CF()!=0);
 }
 
 static uint32_t DRC_CALL_CONV dynrec_sub_dword(uint32_t op1,uint32_t op2) DRC_FC;
@@ -319,7 +341,7 @@ static uint32_t DRC_CALL_CONV dynrec_sub_dword_simple(uint32_t op1,uint32_t op2)
 
 static uint32_t DRC_CALL_CONV dynrec_sbb_dword(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_sbb_dword(uint32_t op1,uint32_t op2) {
-	lflags.oldcf=get_CF()!=0;
+	lflags.oldcf=drc_get_CF()!=0;
 	lf_var1d=op1;
 	lf_var2d=op2;
 	lf_resd=lf_var1d-(lf_var2d+lflags.oldcf);
@@ -329,7 +351,7 @@ static uint32_t DRC_CALL_CONV dynrec_sbb_dword(uint32_t op1,uint32_t op2) {
 
 static uint32_t DRC_CALL_CONV dynrec_sbb_dword_simple(uint32_t op1,uint32_t op2) DRC_FC;
 static uint32_t DRC_CALL_CONV dynrec_sbb_dword_simple(uint32_t op1,uint32_t op2) {
-	return op1-(op2+(Bitu)(get_CF()!=0));
+	return op1-(op2+(Bitu)(drc_get_CF()!=0));
 }
 
 static void DRC_CALL_CONV dynrec_cmp_dword(uint32_t op1,uint32_t op2) DRC_FC;
@@ -539,11 +561,11 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 // INC and DEC keep the carry flag: it is fetched into the flags register
 // before the lazy flags are overwritten. When the lazy flags already come
 // from an INC or DEC (or are evaluated), CF is in the flags register
-// already, as get_CF() would find after its switch; this is the common
+// already, as drc_get_CF() would find after its switch; this is the common
 // case in counting loops.
 #define DRC_LOAD_CF \
 	do { \
-		if (!(lflags.type==t_UNKNOWN || (lflags.type>=t_INCb && lflags.type<=t_DECd))) LoadCF; \
+		if (!(lflags.type==t_UNKNOWN || (lflags.type>=t_INCb && lflags.type<=t_DECd))) SETFLAGBIT(CF,drc_get_CF()); \
 	} while (0)
 
 static uint8_t DRC_CALL_CONV dynrec_inc_byte(uint8_t op) DRC_FC;
@@ -1549,6 +1571,33 @@ static void DRC_CALL_CONV dynrec_mul_dword(uint32_t op) {
 	}
 }
 
+// MUL and IMUL without the flags, for when the next instructions overwrite
+// them before anything reads them (the full versions first have to evaluate
+// the lazy flags, because they keep the ones they do not define).
+static void DRC_CALL_CONV dynrec_mul_dword_simple(uint32_t op) DRC_FC;
+static void DRC_CALL_CONV dynrec_mul_dword_simple(uint32_t op) {
+	uint64_t tempu=(uint64_t)reg_eax*(uint64_t)op;
+	reg_eax=(uint32_t)(tempu);
+	reg_edx=(uint32_t)(tempu >> 32);
+}
+
+static void DRC_CALL_CONV dynrec_imul_dword_simple(uint32_t op) DRC_FC;
+static void DRC_CALL_CONV dynrec_imul_dword_simple(uint32_t op) {
+	int64_t temps=((int64_t)((int32_t)reg_eax))*((int64_t)((int32_t)op));
+	reg_eax=(uint32_t)(temps);
+	reg_edx=(uint32_t)(temps >> 32);
+}
+
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_simple(uint32_t op1,uint32_t op2) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_dimul_dword_simple(uint32_t op1,uint32_t op2) {
+	return op1*op2;
+}
+
+static uint16_t DRC_CALL_CONV dynrec_dimul_word_simple(uint16_t op1,uint16_t op2) DRC_FC;
+static uint16_t DRC_CALL_CONV dynrec_dimul_word_simple(uint16_t op1,uint16_t op2) {
+	return (uint16_t)(op1*op2);
+}
+
 static void DRC_CALL_CONV dynrec_imul_dword(uint32_t op) DRC_FC;
 static void DRC_CALL_CONV dynrec_imul_dword(uint32_t op) {
 	FillFlagsNoCFOF();
@@ -1622,10 +1671,53 @@ static bool DRC_CALL_CONV dynrec_idiv_word(uint16_t op) {
 	return false;
 }
 
+// 64-bit by 32-bit division is a long library routine on 32-bit hosts without
+// a divide instruction for it (32-bit ARM). DIV and IDIV are done there with
+// 32-bit division when the upper half of the dividend is only its extension,
+// and otherwise from an estimate in double precision that one multiplication
+// puts right.
+#if !defined(DRC_FAST_DIV64)
+# if defined(__arm__) && defined(__VFP_FP__) && !defined(__SOFTFP__)
+#  define DRC_FAST_DIV64 1
+# else
+#  define DRC_FAST_DIV64 0
+# endif
+#endif
+
+#if DRC_FAST_DIV64
+// hi:lo / d for hi < d (so the quotient fits in 32 bits)
+static INLINE uint32_t drc_udiv64_32(uint32_t hi,uint32_t lo,uint32_t d,uint32_t *rem) {
+	// the estimate is within one of the quotient: the dividend is rounded
+	// to 53 bits and the division is correctly rounded, which moves a
+	// quotient below 2^32 by far less than one
+	const double qd=((double)hi*4294967296.0+(double)lo)/(double)d;
+	uint32_t q=(qd>=4294967295.0) ? 0xffffffffu : (uint32_t)qd;
+	const uint64_t n=(((uint64_t)hi)<<32)|lo;
+	int64_t r=(int64_t)(n-(uint64_t)q*d);
+	if (r<0) { q--; r+=d; }
+	else if (r>=(int64_t)d) { q++; r-=d; }
+	*rem=(uint32_t)r;
+	return q;
+}
+#endif
+
 static bool DRC_CALL_CONV dynrec_div_dword(uint32_t op) DRC_FC;
 static bool DRC_CALL_CONV dynrec_div_dword(uint32_t op) {
 	Bitu val=op;
 	if (val==0) return CPU_PrepareException(0,0);
+#if DRC_FAST_DIV64
+	if (reg_edx==0) {
+		const uint32_t n=reg_eax;
+		reg_eax=n/op;
+		reg_edx=n%op;
+		return false;
+	}
+	if (reg_edx>=op) return CPU_PrepareException(0,0);	// the quotient needs more than 32 bits
+	uint32_t rem;
+	reg_eax=drc_udiv64_32(reg_edx,reg_eax,op,&rem);
+	reg_edx=rem;
+	return false;
+#else
 	uint64_t num=(((uint64_t)reg_edx)<<32)|reg_eax;
 	uint64_t quo=num/val;
 	uint32_t rem=(uint32_t)(num % val);
@@ -1634,12 +1726,41 @@ static bool DRC_CALL_CONV dynrec_div_dword(uint32_t op) {
 	reg_edx=rem;
 	reg_eax=quo32;
 	return false;
+#endif
 }
 
 static bool DRC_CALL_CONV dynrec_idiv_dword(uint32_t op) DRC_FC;
 static bool DRC_CALL_CONV dynrec_idiv_dword(uint32_t op) {
 	Bits val=(int32_t)op;
 	if (val==0) return CPU_PrepareException(0,0);
+#if DRC_FAST_DIV64
+	if (reg_edx==(uint32_t)((int32_t)reg_eax>>31)) {
+		// the dividend is a sign-extended 32-bit number (CDQ; IDIV)
+		const int32_t n=(int32_t)reg_eax;
+		if (n==INT32_MIN && val==-1) return CPU_PrepareException(0,0);
+		reg_eax=(uint32_t)(n/(int32_t)val);
+		reg_edx=(uint32_t)(n%(int32_t)val);
+		return false;
+	} else {
+		const bool nneg=(int32_t)reg_edx<0;
+		const bool dneg=val<0;
+		uint64_t un=(((uint64_t)reg_edx)<<32)|reg_eax;
+		if (nneg) un=0-un;
+		const uint32_t ud=dneg ? 0u-(uint32_t)op : (uint32_t)op;
+		if ((uint32_t)(un>>32)>=ud) return CPU_PrepareException(0,0);
+		uint32_t urem;
+		const uint32_t uquo=drc_udiv64_32((uint32_t)(un>>32),(uint32_t)un,ud,&urem);
+		if (nneg!=dneg) {
+			if (uquo>0x80000000u) return CPU_PrepareException(0,0);
+			reg_eax=0u-uquo;
+		} else {
+			if (uquo>0x7fffffffu) return CPU_PrepareException(0,0);
+			reg_eax=uquo;
+		}
+		reg_edx=nneg ? 0u-urem : urem;
+		return false;
+	}
+#endif
 	int64_t num=(((uint64_t)reg_edx)<<32)|reg_eax;	
 	int64_t quo=num/val;
 	int32_t rem=(int32_t)(num % val);

@@ -541,8 +541,15 @@ static void dyn_imul_gvev(Bitu immsize) {
 			break;
 	}
 
-	if (decode.big_op) gen_call_function_raw(dynrec_dimul_dword);
-	else gen_call_function_raw(dynrec_dimul_word);
+	// the flags IMUL keeps are evaluated by the call; it becomes the plain
+	// multiplication when the flags are overwritten before they are read
+	if (decode.big_op) {
+		InvalidateFlagsPartially(dynrec_dimul_dword_simple,(DRC_PTR_SIZE_IM)cache.pos,t_MUL);
+		gen_call_function_raw(dynrec_dimul_dword);
+	} else {
+		InvalidateFlagsPartially(dynrec_dimul_word_simple,(DRC_PTR_SIZE_IM)cache.pos,t_MUL);
+		gen_call_function_raw(dynrec_dimul_word);
+	}
 
 	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
 }
@@ -769,11 +776,17 @@ static void dyn_grp3_ev(void) {
 		dyn_sop_word_gencall(SOP_NEG,decode.big_op);
 		break;
 	case 0x4:	// mul Eb
-		if (decode.big_op) gen_call_function_raw(dynrec_mul_dword);
+		if (decode.big_op) {
+			InvalidateFlagsPartially(dynrec_mul_dword_simple,(DRC_PTR_SIZE_IM)cache.pos,t_MUL);
+			gen_call_function_raw(dynrec_mul_dword);
+		}
 		else gen_call_function_raw(dynrec_mul_word);
 		return;
 	case 0x5:	// imul Eb
-		if (decode.big_op) gen_call_function_raw(dynrec_imul_dword);
+		if (decode.big_op) {
+			InvalidateFlagsPartially(dynrec_imul_dword_simple,(DRC_PTR_SIZE_IM)cache.pos,t_MUL);
+			gen_call_function_raw(dynrec_imul_dword);
+		}
 		else gen_call_function_raw(dynrec_imul_word);
 		return;
 	case 0x6:	// div Eb

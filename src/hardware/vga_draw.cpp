@@ -7236,6 +7236,12 @@ void VGA_CheckScanLength(void) {
 	}
 }
 
+#ifdef C_AAR
+/* Set by the mode setup when an SVGA 256-colour mode (M_LIN8) is drawn as
+ * palette indices; the line functions below must then stay 8-bit. */
+static bool vga_lin8_indexed = false;
+#endif
+
 void VGA_ActivateHardwareCursor(void) {
 	bool hwcursor_active=false;
 
@@ -7249,6 +7255,15 @@ void VGA_ActivateHardwareCursor(void) {
 	 * (Whiplash hides the mouse cursor during races but keeps its 320x200 game view in the overlay.) */
 	const bool s3_streams = (svgaCard == SVGA_S3Trio && (s3Card == S3_Trio64V || s3Card >= S3_ViRGE));
 	const bool linear_mode = (vga.mode == M_LIN8 || vga.mode == M_LIN15 || vga.mode == M_LIN16 || vga.mode == M_LIN24 || vga.mode == M_LIN32);
+
+#ifdef C_AAR
+	if (vga.mode == M_LIN8 && vga_lin8_indexed) {
+		/* the 8-bit cursor function returns the display memory itself on
+		 * lines the cursor does not touch */
+		VGA_DrawLine = hwcursor_active ? VGA_Draw_VGA_Line_HWMouse : VGA_Draw_Linear_Line;
+		return;
+	}
+#endif
 
 	if (hwcursor_active || (s3_streams && linear_mode)) {
 		switch(vga.mode) {
@@ -8061,6 +8076,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				else
 					pix_per_char = 4;
 
+#ifdef C_AAR
+				/* indexed output; not with the S3 streams overlay (it is mixed in as RGB)
+				 * nor the retrace effect (it needs the copy the 32-bit function makes) */
+				vga_lin8_indexed = VGA_AAR_IndexedOutput() && !vga_enable_hretrace_effects &&
+					!(svgaCard == SVGA_S3Trio && (s3Card == S3_Trio64V || s3Card >= S3_ViRGE));
+				if (vga_lin8_indexed) bpp = 8;
+#endif
 				VGA_ActivateHardwareCursor();
 				break;
 			case M_LIN24:
