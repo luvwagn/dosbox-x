@@ -456,26 +456,10 @@ uint32_t get_PF(void) {
 	switch (lflags.type) {
 	case t_UNKNOWN:
 		return GETFLAG(PF);
-	case t_XORd:
-	case t_ADDd:
-	case t_SUBd:
-	case t_ANDd:
-	case t_ADCd:
-	case t_SHRd:
-	case t_SHLd:
-	case t_SARd:
-	case t_ORd:
-		return	PARITY32(lf_resd);
-	case t_XORw:
-	case t_ADDw:
-	case t_SUBw:
-	case t_ANDw:
-	case t_ADCw:
-	case t_SHRw:
-	case t_SHLw:
-	case t_SARw:
-	case t_ORw:
-		return	PARITY16(lf_resw);
+	/* PF is the parity of the low byte of the result, whatever the operand
+	 * size (FillFlags has always computed it that way; this function used the
+	 * whole word or dword for some 16- and 32-bit operations, so a JP or SETP
+	 * directly after one of them disagreed with PUSHF) */
 	default:
 		return	(parity_lookup[lf_resb]);
 	}
