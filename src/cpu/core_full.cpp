@@ -130,6 +130,20 @@ nextopcode:;
 		SaveIP();
 		continue;
 illegalopcode:
+		{
+			/* This core knows the 386's instructions and few later ones, but it
+			 * also runs the guest's page fault handler for the other cores
+			 * (PageFaultCore in paging.cpp), where a Pentium's CMPXCHG8B, say,
+			 * must not become an invalid opcode exception. Nothing of the
+			 * instruction has been done yet: let the normal core run it. That
+			 * one raises the exception when it does not have it either. */
+			const Bits cycles_left=CPU_Cycles;
+			CPU_Cycles=1;
+			const Bits ret=CPU_Core_Normal_Run();
+			CPU_Cycles=cycles_left;
+			if (ret) return ret;
+			continue;
+		}
 #if C_DEBUG	
 		{
 			bool ignore=false;
