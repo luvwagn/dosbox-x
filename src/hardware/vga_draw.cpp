@@ -1379,6 +1379,15 @@ static void VGA_RawDraw_VGA_Planar_Xlat32_Line(uint8_t *dst,Bitu vidstart, Bitu 
 	EGA_Planar_Common_Line<MCH_RAW_SNAPSHOT,uint8_t>(dst,vidstart,line);
 }
 
+#ifdef C_AAR
+/* AAR indexed output: 16-colour planar modes as palette indices (see above). */
+static uint8_t * VGA_Draw_VGA_Planar_Indexed_Line(Bitu vidstart, Bitu line) {
+	/* the snapshot form draws the same pixels but returns NULL */
+	EGA_Planar_Common_Line<MCH_RAW_SNAPSHOT,uint8_t>(TempLine,vidstart,line);
+	return TempLine + vga.draw.panning;
+}
+#endif
+
 template <const unsigned int card,typename templine_type_t> static inline void EGA_Planar2BPP_Common_Block(templine_type_t * const draw,const VGA_Latch pixels) {
     uint16_t val,val2;
 
@@ -3123,6 +3132,17 @@ static uint8_t* VGA_TEXT_Xlat32_Draw_Line(Bitu vidstart, Bitu line) {
 static void VGA_TEXT_Xlat32_RawDraw_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
     EGAVGA_TEXT_Combined_Draw_Line<MCH_RAW_SNAPSHOT,uint8_t>(dst,vidstart,line);
 }
+
+#ifdef C_AAR
+/* AAR indexed output: text as palette indices. In text and 16-colour modes
+ * DAC/palette entry i holds the colour of attribute (i & 15) through the
+ * attribute controller (VGA_DAC_UpdateColor), which is what xlat32 holds. */
+static uint8_t* VGA_TEXT_Indexed_Draw_Line(Bitu vidstart, Bitu line) {
+    /* the snapshot form draws from TempLine itself (no panning) and returns NULL */
+    EGAVGA_TEXT_Combined_Draw_Line<MCH_RAW_SNAPSHOT,uint8_t>(TempLine,vidstart,line);
+    return TempLine;
+}
+#endif
 
 extern bool pc98_attr4_graphic;
 extern uint8_t GDC_display_plane;
@@ -8093,6 +8113,12 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 						VGA_DrawRawLine = VGA_RawDraw_VGA_Planar_Xlat32_Line;
 					}
 					bpp = 32;
+#ifdef C_AAR
+					if (VGA_DrawLine == VGA_Draw_VGA_Planar_Xlat32_Line && VGA_AAR_IndexedOutput()) {
+						VGA_DrawLine = VGA_Draw_VGA_Planar_Indexed_Line;
+						bpp = 8;
+					}
+#endif
 				}
 				break;
 			case M_CGA16:
@@ -8213,6 +8239,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 					VGA_DrawLine = VGA_TEXT_Xlat32_Draw_Line;
 					VGA_DrawRawLine = VGA_TEXT_Xlat32_RawDraw_Line;
 					bpp = 32;
+#ifdef C_AAR
+					if (VGA_AAR_IndexedOutput() &&
+					    !((vga.attr.mode_control & 0x40) && enable_supermegazeux_256colortext)) {
+						VGA_DrawLine = VGA_TEXT_Indexed_Draw_Line;
+						bpp = 8;
+					}
+#endif
 				}
 				break;
 			case M_HERC_GFX:
