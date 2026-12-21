@@ -1403,6 +1403,9 @@ static void InitFlagsOptimization(void) {
 	drc_flagsrc_op=(PhysPt)~0u;
 	drc_prev_op_start=(PhysPt)~0u;
 	mf_functions_num=0;
+#ifdef DRC_INLINE_LAZY_FLAGS
+	drc_hf_pos=NULL;
+#endif
 }
 
 // replace all queued functions with their simpler variants

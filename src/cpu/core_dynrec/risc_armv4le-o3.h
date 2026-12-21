@@ -254,6 +254,21 @@ static Bits get_min_imm_gen_len(uint32_t imm) {
 }
 #endif
 
+// lazy flags set inline (see gen_inline_flags_dop)
+#define DRC_INLINE_LAZY_FLAGS 1
+bool drc_inline_lazy_flags=true;	// [cpu] dynrec inline flags
+
+// the cache position up to which the host's flags are those of the last
+// inline operation, and that operation's lazy flags type
+static const uint8_t * drc_hf_pos=NULL;
+static Bitu drc_hf_type=0;
+// first instruction of every inline sequence (0: none emitted yet)
+static uint32_t drc_inline_flags_sig=0;
+
+// around code that leaves the host's flags alone
+#define DRC_HF_KEEP_BEGIN const bool drc_hf_keep=(drc_hf_pos==cache.pos)
+#define DRC_HF_KEEP_END do { if (drc_hf_keep) drc_hf_pos=cache.pos; } while (0)
+
 // move a 32bit constant value into dest_reg
 static void gen_mov_dword_to_reg_imm(HostReg dest_reg,uint32_t imm) {
 #if C_TARGETCPU == ARMV7LE
@@ -710,6 +725,7 @@ static void gen_sub_direct_word(void* dest,uint32_t imm,bool dword) {
 
 	if (!dword) imm &= 0xffff;
 	if(!imm) return;
+	DRC_HF_KEEP_BEGIN;
 
 	if (!gen_mov_memval_to_reg(temp3, dest, (dword)?4:2)) {
 		gen_mov_dword_to_reg_imm(temp1, (uint32_t)dest);
@@ -744,6 +760,7 @@ static void gen_sub_direct_word(void* dest,uint32_t imm,bool dword) {
 	if (!gen_mov_memval_from_reg(temp3, dest, (dword)?4:2)) {
 		gen_mov_word_from_reg_helper(temp3, dest, dword, temp1);
 	}
+	DRC_HF_KEEP_END;
 }
 
 // subtract an 8bit constant value from a dword memory value
@@ -976,11 +993,211 @@ static void gen_return_function(void) {
 #endif
 }
 
+// ---- lazy flags set inline, and branches on the host's flags ----
+//
+// The 32-bit ADD, SUB, CMP, AND, OR, XOR and TEST leave their operands, the
+// result and the type in lflags. When lflags can be addressed from
+// FC_REGS_ADDR (it is within 4 KB of cpu_regs) that is six instructions,
+// stored inline instead of through a function call. The operation itself is
+// done with the host's flag-setting instruction, so a conditional jump that
+// follows before anything else changes the host's flags is a single branch
+// (gen_branch_on_host_flags).
+
+// what an inline sequence looks like for a lazy flags type
+enum { DRC_IF_NONE, DRC_IF_ADD, DRC_IF_SUB, DRC_IF_LOGIC, DRC_IF_INCDEC };
+static int drc_inline_flags_kind(Bitu flags_type,uint32_t *shift,bool *discard) {
+	*discard=false;
+	switch (flags_type) {
+		case t_ADDb: *shift=24; return DRC_IF_ADD;
+		case t_ADDw: *shift=16; return DRC_IF_ADD;
+		case t_ADDd: *shift=0; return DRC_IF_ADD;
+		case t_CMPb: *discard=true; // fall through
+		case t_SUBb: *shift=24; return DRC_IF_SUB;
+		case t_CMPw: *discard=true; // fall through
+		case t_SUBw: *shift=16; return DRC_IF_SUB;
+		case t_CMPd: *discard=true; // fall through
+		case t_SUBd: *shift=0; return DRC_IF_SUB;
+		case t_TESTb: *discard=true; // fall through
+		case t_ANDb: case t_ORb: case t_XORb: *shift=24; return DRC_IF_LOGIC;
+		case t_TESTw: *discard=true; // fall through
+		case t_ANDw: case t_ORw: case t_XORw: *shift=16; return DRC_IF_LOGIC;
+		case t_TESTd: *discard=true; // fall through
+		case t_ANDd: case t_ORd: case t_XORd: *shift=0; return DRC_IF_LOGIC;
+		case t_INCd: case t_DECd: *shift=0; return DRC_IF_INCDEC;
+		default: return DRC_IF_NONE;
+	}
+}
+
+static bool drc_inline_flags_offset(intptr_t *off) {
+	*off=(intptr_t)((uintptr_t)&lflags-(uintptr_t)&cpu_regs);
+	return drc_inline_lazy_flags && *off>=0 && *off+(intptr_t)sizeof(LazyFlags)<=4096;
+}
+
+// FC_RETOP = FC_OP1 <op> FC_OP2 with the lazy flags of type flags_type;
+// returns false (and emits nothing) when that is not possible.
+//
+// 32 bits (24 bytes):          8 and 16 bits, ADD/SUB/CMP (32 bytes):
+//   str a1, lflags.var1          str a1, lflags.var1
+//   str a2, lflags.var2          str a2, lflags.var2
+//   <op>s a1, a1, a2             mov ip, a1, lsl #shift
+//   str a1, lflags.res           <op>s ip, ip, a2, lsl #shift
+//   mov ip, #type                mov a1, ip, lsr #shift
+//   str ip, lflags.type          str a1, lflags.res; mov ip, #type; str ip, lflags.type
+// 8 and 16 bits, AND/OR/XOR/TEST (32 bytes): str; str; <op> a1, a1, a2;
+//   uxtb/uxth a1, a1; movs ip, a1, lsl #shift; str a1, lflags.res; mov; str
+// (operands shifted to the top of the register give the host's N, Z, C and V
+// the meaning they have for the narrow operation)
+static bool gen_inline_flags_dop(Bitu flags_type) {
+	intptr_t off;
+	uint32_t shift,op;
+	bool discard;
+	const int kind=drc_inline_flags_kind(flags_type,&shift,&discard);
+
+	if (kind==DRC_IF_NONE || kind==DRC_IF_INCDEC) return false;
+	if (!drc_inline_flags_offset(&off)) return false;
+#if C_TARGETCPU != ARMV7LE
+	if (shift) return false;
+#endif
+	drc_inline_flags_sig=STR_IMM(HOST_a1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1));
+	cache_addd( drc_inline_flags_sig );      // str a1, [FC_REGS_ADDR, #lflags.var1]
+	cache_addd( STR_IMM(HOST_a2, FC_REGS_ADDR, off+offsetof(LazyFlags,var2)) );      // str a2, [FC_REGS_ADDR, #lflags.var2]
+	if (kind==DRC_IF_LOGIC) {
+		switch (flags_type) {
+			case t_ORb: case t_ORw: case t_ORd: op=ORR_REG_LSL_IMM(FC_RETOP, HOST_a1, HOST_a2, 0); break;
+			case t_XORb: case t_XORw: case t_XORd: op=EOR_REG_LSL_IMM(FC_RETOP, HOST_a1, HOST_a2, 0); break;
+			default: op=AND_REG_LSL_IMM(FC_RETOP, HOST_a1, HOST_a2, 0); break;
+		}
+		if (!shift) {
+			cache_addd( op | 0x00100000u );      // <op>s FC_RETOP, a1, a2
+		} else {
+			cache_addd( op );      // <op> FC_RETOP, a1, a2
+#if C_TARGETCPU == ARMV7LE
+			cache_addd( shift==24 ? UXTB(FC_RETOP, FC_RETOP, 0) : UXTH(FC_RETOP, FC_RETOP, 0) );      // uxtb/uxth FC_RETOP, FC_RETOP
+#endif
+			cache_addd( MOV_REG_LSL_IMM(temp1, FC_RETOP, shift) | 0x00100000u );      // movs temp1, FC_RETOP, lsl #shift
+		}
+	} else {
+		if (!shift) {
+			op=(kind==DRC_IF_ADD) ? ADD_REG_LSL_IMM(FC_RETOP, HOST_a1, HOST_a2, 0) : SUB_REG_LSL_IMM(FC_RETOP, HOST_a1, HOST_a2, 0);
+			cache_addd( op | 0x00100000u );      // <op>s FC_RETOP, a1, a2
+		} else {
+			op=(kind==DRC_IF_ADD) ? ADD_REG_LSL_IMM(temp1, temp1, HOST_a2, shift) : SUB_REG_LSL_IMM(temp1, temp1, HOST_a2, shift);
+			cache_addd( MOV_REG_LSL_IMM(temp1, HOST_a1, shift) );      // mov temp1, a1, lsl #shift
+			cache_addd( op | 0x00100000u );      // <op>s temp1, temp1, a2, lsl #shift
+			cache_addd( MOV_REG_LSR_IMM(FC_RETOP, temp1, shift) );      // mov FC_RETOP, temp1, lsr #shift
+		}
+	}
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );      // str FC_RETOP, [FC_REGS_ADDR, #lflags.res]
+	cache_addd( MOV_IMM(temp1, flags_type, 0) );      // mov temp1, #flags_type
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // str temp1, [FC_REGS_ADDR, #lflags.type]
+	drc_hf_pos=cache.pos;
+	drc_hf_type=flags_type;
+	return true;
+}
+
+// 32-bit INC or DEC of FC_OP1 into FC_RETOP with its lazy flags (52 bytes).
+// These keep the carry flag: unless the lazy flags already hold it in the
+// flags register (type unknown, INC or DEC), load_cf(op) is called first; it
+// must put CF there and return op.
+//   ldr ip, lflags.type; cmp ip, #t_UNKNOWN; subne ip, ip, #t_INCb;
+//   cmpne ip, #(t_DECd-t_INCb); bls +2; movw/movt ip, #load_cf; blx ip;
+//   str a1, lflags.var1; adds/subs a1, a1, #1; str a1, lflags.res;
+//   mov ip, #type; str ip, lflags.type
+static uint32_t drc_inline_incdec_sig=0;
+#if C_TARGETCPU == ARMV7LE
+template <typename T> static bool gen_inline_flags_incdec(Bitu flags_type,const T load_cf) {
+	intptr_t off;
+
+	if (flags_type!=t_INCd && flags_type!=t_DECd) return false;
+	if (!drc_inline_flags_offset(&off)) return false;
+	drc_inline_incdec_sig=LDR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type));
+	cache_addd( drc_inline_incdec_sig );      // ldr temp1, [FC_REGS_ADDR, #lflags.type]
+	cache_addd( CMP_IMM(temp1, t_UNKNOWN, 0) );      // cmp temp1, #t_UNKNOWN
+	cache_addd( (SUB_IMM(temp1, temp1, t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // subne temp1, temp1, #t_INCb
+	cache_addd( (CMP_IMM(temp1, t_DECd-t_INCb, 0) & 0x0fffffffu) | 0x10000000u );      // cmpne temp1, #(t_DECd-t_INCb)
+	cache_addd( 0x9a000002u );      // bls past the call
+	cache_addd( MOVW(temp1, ((uint32_t)load_cf) & 0xffff) );      // movw temp1, #(load_cf & 0xffff)
+	cache_addd( MOVT(temp1, ((uint32_t)load_cf) >> 16) );      // movt temp1, #(load_cf >> 16)
+	cache_addd( BLX_REG(temp1) );      // blx temp1
+	cache_addd( STR_IMM(HOST_a1, FC_REGS_ADDR, off+offsetof(LazyFlags,var1)) );      // str a1, [FC_REGS_ADDR, #lflags.var1]
+	cache_addd( (flags_type==t_INCd ? ADD_IMM(FC_RETOP, HOST_a1, 1, 0) : SUB_IMM(FC_RETOP, HOST_a1, 1, 0)) | 0x00100000u );      // adds/subs FC_RETOP, a1, #1
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off+offsetof(LazyFlags,res)) );      // str FC_RETOP, [FC_REGS_ADDR, #lflags.res]
+	cache_addd( MOV_IMM(temp1, flags_type, 0) );      // mov temp1, #flags_type
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, off+offsetof(LazyFlags,type)) );      // str temp1, [FC_REGS_ADDR, #lflags.type]
+	drc_hf_pos=cache.pos;
+	drc_hf_type=flags_type;
+	return true;
+}
+#else
+template <typename T> static bool gen_inline_flags_incdec(Bitu,const T) { return false; }
+#endif
+
+// A branch on the host's flags when they are still those of the last inline
+// operation and express the x86 condition (cond: 0 O, 1 NO, 2 B, 3 NB, 4 Z,
+// 5 NZ, 6 BE, 7 NBE, 8 S, 9 NS, 10 P, 11 NP, 12 L, 13 NL, 14 LE, 15 NLE).
+// Returns the position of the branch for gen_fill_branch, or 0.
+static DRC_PTR_SIZE_IM gen_branch_on_host_flags(Bitu x86cond) {
+	// host condition codes: EQ 0, NE 1, CS 2, CC 3, MI 4, PL 5, VS 6, VC 7,
+	// HI 8, LS 9, GE 10, LT 11, GT 12, LE 13; -1: not expressible
+	static const int8_t after_sub[16]={ 6, 7, 3, 2, 0, 1, 9, 8, 4, 5,-1,-1,11,10,13,12};	// C is "no borrow"
+	static const int8_t after_add[16]={ 6, 7, 2, 3, 0, 1,-1,-1, 4, 5,-1,-1,11,10,13,12};
+	// logic: only N and Z are the operation's; CF and OF are clear
+	static const int8_t after_logic[16]={-1,-1,-1,-1, 0, 1, 0, 1, 4, 5,-1,-1, 4, 5,-1,-1};
+	// INC and DEC: the host's C is not the x86 CF
+	static const int8_t after_incdec[16]={ 6, 7,-1,-1, 0, 1,-1,-1, 4, 5,-1,-1,11,10,13,12};
+	int cond;
+	uint32_t shift;
+	bool discard;
+
+	if (drc_hf_pos!=cache.pos) return 0;
+	switch (drc_inline_flags_kind(drc_hf_type,&shift,&discard)) {
+		case DRC_IF_ADD: cond=after_add[x86cond&15]; break;
+		case DRC_IF_SUB: cond=after_sub[x86cond&15]; break;
+		case DRC_IF_LOGIC: cond=after_logic[x86cond&15]; break;
+		case DRC_IF_INCDEC: cond=after_incdec[x86cond&15]; break;
+		default: return 0;
+	}
+	if (cond<0) return 0;
+	cache_addd( ((uint32_t)cond << 28) | 0x0a000000u );      // b<cond> taken
+	return (DRC_PTR_SIZE_IM)cache.pos-4;
+}
+
 #ifdef DRC_FLAGS_INVALIDATION
 
 // called when a call to a function can be replaced by a
 // call to a simpler function
 static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+	if (drc_inline_flags_sig!=0 && *(uint32_t*)pos==drc_inline_flags_sig) {
+		// an inline sequence (gen_inline_flags_dop): only the operation is
+		// needed, and not even that for CMP and TEST
+		uint32_t shift;
+		bool discard;
+		const int kind=drc_inline_flags_kind(flags_type,&shift,&discard);
+		(void)fct_ptr;
+		if (discard) {
+			*(uint32_t*)pos=B_FWD((shift ? 32 : 24)-8);			// b past the sequence
+		} else if (!shift) {
+			*(uint32_t*)pos=*(uint32_t*)(pos+8) & ~0x00100000u;		// <op> FC_RETOP, a1, a2
+			*(uint32_t*)(pos+4)=B_FWD(24-4-8);
+		} else if (kind==DRC_IF_LOGIC) {
+			*(uint32_t*)pos=*(uint32_t*)(pos+8);				// <op> FC_RETOP, a1, a2
+			*(uint32_t*)(pos+4)=*(uint32_t*)(pos+12);			// uxtb/uxth
+			*(uint32_t*)(pos+8)=B_FWD(32-8-8);
+		} else {
+			const uint32_t op=*(uint32_t*)(pos+12) & ~0x00100000u, back=*(uint32_t*)(pos+16);
+			*(uint32_t*)pos=*(uint32_t*)(pos+8);				// mov temp1, a1, lsl #shift
+			*(uint32_t*)(pos+4)=op;						// <op> temp1, temp1, a2, lsl #shift
+			*(uint32_t*)(pos+8)=back;					// mov FC_RETOP, temp1, lsr #shift
+			*(uint32_t*)(pos+12)=B_FWD(32-12-8);
+		}
+		return;
+	}
+	if (drc_inline_incdec_sig!=0 && *(uint32_t*)pos==drc_inline_incdec_sig) {
+		// gen_inline_flags_incdec: only the addition is needed
+		*(uint32_t*)pos=*(uint32_t*)(pos+36) & ~0x00100000u;		// add/sub FC_RETOP, a1, #1
+		*(uint32_t*)(pos+4)=B_FWD(52-4-8);
+		return;
+	}
 #ifdef DRC_FLAGS_INVALIDATION_DCODE
 	// try to avoid function calls but rather directly fill in code
 	switch (flags_type) {
@@ -1299,16 +1516,20 @@ static void gen_mov_regval16_from_reg(HostReg src_reg,Bitu index) {
 
 // move 32bit of register into cpu_regs[index] using FC_REGS_ADDR (index modulo 4 must be zero)
 static void gen_mov_regval32_from_reg(HostReg src_reg,Bitu index) {
+	DRC_HF_KEEP_BEGIN;
 	cache_addd( STR_IMM(src_reg, FC_REGS_ADDR, index) );      // str src_reg, [FC_REGS_ADDR, #index]
+	DRC_HF_KEEP_END;
 }
 
 // move 32bit (dword==true) or 16bit (dword==false) of a register into cpu_regs[index] using FC_REGS_ADDR (if dword==true index modulo 4 must be zero) (if dword==false index modulo 2 must be zero)
 static void gen_mov_regword_from_reg(HostReg src_reg,Bitu index,bool dword) {
+	DRC_HF_KEEP_BEGIN;
 	if (dword) {
 		cache_addd( STR_IMM(src_reg, FC_REGS_ADDR, index) );      // str src_reg, [FC_REGS_ADDR, #index]
 	} else {
 		cache_addd( STRH_IMM(src_reg, FC_REGS_ADDR, index) );      // strh src_reg, [FC_REGS_ADDR, #index]
 	}
+	DRC_HF_KEEP_END;
 }
 
 // move the lowest 8bit of a register into cpu_regs[index] using FC_REGS_ADDR

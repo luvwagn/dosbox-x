@@ -480,6 +480,9 @@ void CPU_Core_Dynrec_Cache_Init(bool enable_cache) {
 	{
 		Section_prop *section = static_cast<Section_prop *>(control->GetSection("cpu"));
 		if (section != NULL) drc_branch_on_known_flags = section->Get_bool("dynrec known flags branch");
+#ifdef DRC_INLINE_LAZY_FLAGS
+		if (section != NULL) drc_inline_lazy_flags = section->Get_bool("dynrec inline flags");
+#endif
 	}
 	// Initialize code cache and dynamic blocks
 	cache_init(enable_cache);

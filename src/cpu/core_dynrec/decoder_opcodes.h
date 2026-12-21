@@ -1123,6 +1123,11 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	dyn_reduce_cycles();
 
 	DRC_PTR_SIZE_IM data=0;
+#ifdef DRC_INLINE_LAZY_FLAGS
+	// the host's flags are still those of the instruction before this jump
+	data=gen_branch_on_host_flags((Bitu)btype);
+	if (!data)
+#endif
 #ifdef DRC_BRANCH_ON_KNOWN_FLAGS
 	// the instruction just before this jump set the flags in a known way
 	if (drc_branch_on_known_flags && drc_flagsrc_op!=(PhysPt)~0u && drc_flagsrc_op==drc_prev_op_start)
