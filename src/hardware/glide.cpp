@@ -18,6 +18,7 @@
 
 
 #include "dosbox.h"
+extern uint32_t mem_handler_serial;	// memory.cpp: MEM_GetPageHandler() may answer differently now
 #include "inout.h"
 #include "logging.h"
 #include "mem.h"
@@ -426,7 +427,7 @@ public:
 	    // void grGlideShutdown(void)
 	    FP.grFunction0 = (pfunc0)fn_pt[_grGlideShutdown0];
 	    if(FP.grFunction0) FP.grFunction0();
-	    glide.enabled = false;
+	    glide.enabled = false; mem_handler_serial++;
 	}
 
 	SAFE_DELETE(glide.lfb_pagehandler);
@@ -502,7 +503,7 @@ void GLIDE_ResetScreen(bool update)
 
 void GLIDE_DisableScreen(void)
 {
-	glide.enabled = false;	/* if not disabled, GFX_ResetScreen() will call GLIDE_ResetScreen() */
+	glide.enabled = false; mem_handler_serial++;	/* if not disabled, GFX_ResetScreen() will call GLIDE_ResetScreen() */
 	VGA_SetOverride(false);
 	GFX_ResetScreen();
 }
@@ -1306,7 +1307,7 @@ static void process_msg(Bitu value)
 	    mem_writed(param[10], glide.lfb_pagehandler->GetPhysPt());
 	}
 
-	glide.enabled = true;
+	glide.enabled = true; mem_handler_serial++;
 	glide.width = param[8];
 	glide.height = param[9];
 	GrOriginLocation = param[5];

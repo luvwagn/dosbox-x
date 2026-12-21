@@ -25,6 +25,8 @@
 #include "lazyflags.h"
 #include "cpu.h"
 #include "logging.h"
+#include "control.h"
+#include "setup.h"
 
 extern bool do_pse;
 extern bool enable_pse;
@@ -983,7 +985,10 @@ Bitu PAGING_GetDirBase(void) {
 	return paging.cr3;
 }
 
+static INLINE void SwitchCPL_Forget(void);	// PAGING_SwitchCPL keeps nothing across this
+
 void PAGING_InitTLB(void) {
+	SwitchCPL_Forget();
 	for (Bitu i=0;i<TLB_SIZE;i++) {
 		paging.tlb.read[i]=nullptr;
 		paging.tlb.write[i]=nullptr;
@@ -997,6 +1002,7 @@ void PAGING_InitTLB(void) {
 }
 
 void PAGING_ClearTLB(void) {
+	SwitchCPL_Forget();
 //	LOG_MSG("CLEAR                          m% 4u, kr% 4u, krw% 4u, ur% 4u",
 //		paging.links.used, paging.kro_links.used, paging.krw_links.used, paging.ure_links.used);
 
@@ -1015,6 +1021,7 @@ void PAGING_ClearTLB(void) {
 }
 
 void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
+	SwitchCPL_Forget();
 	for (;pages>0;pages--) {
 		paging.tlb.read[lin_page]=nullptr;
 		paging.tlb.write[lin_page]=nullptr;
@@ -1025,6 +1032,7 @@ void PAGING_UnlinkPages(PageNum lin_page,PageNum pages) {
 }
 
 void PAGING_MapPage(PageNum lin_page,PageNum phys_page) {
+	SwitchCPL_Forget();
 	if (lin_page<LINK_START) {
 		paging.firstmb[lin_page]=(uint32_t)phys_page;
 		paging.tlb.read[lin_page]=nullptr;
@@ -1145,7 +1153,45 @@ void PAGING_LinkPage(PageNum lin_page,PageNum phys_page) {
 }
 
 // parameter is the new cpl mode
-void PAGING_SwitchCPL(bool isUser) {
+// What the pages of the three lists looked like in supervisor mode, kept
+// across the stay in user mode: coming back, the entries are put back as
+// they were instead of being worked out again from the page handlers (which
+// is most of the cost of a ring switch). The kept entries are only used when
+// nothing that they were worked out from can have changed in between: no
+// page handler (mem_handler_serial), nothing unlinked or cleared.
+extern uint32_t mem_handler_serial;	// memory.cpp
+struct SwitchCPLEntry {
+	HostPt read,write;
+	PageHandler *readhandler,*writehandler;
+};
+static struct {
+	SwitchCPLEntry *krw,*kr,*ur;	// one for each entry of the list
+	Bitu krw_used,kr_used,ur_used;	// how many are kept
+	uint32_t serial;
+	bool valid;						// the kept entries are of the current stay in user mode
+	bool wp;
+} switchcpl_kept = { nullptr,nullptr,nullptr,0,0,0,0,false,false };
+bool paging_keep_switchcpl = true;	// [cpu] paging keep ring switch entries
+
+static INLINE void SwitchCPL_Forget(void) {
+	switchcpl_kept.valid=false;
+}
+
+static INLINE void SwitchCPL_Keep(SwitchCPLEntry &kept,const tlbentry_t tlb_index) {
+	kept.read=paging.tlb.read[tlb_index];
+	kept.write=paging.tlb.write[tlb_index];
+	kept.readhandler=paging.tlb.readhandler[tlb_index];
+	kept.writehandler=paging.tlb.writehandler[tlb_index];
+}
+
+static INLINE void SwitchCPL_PutBack(const SwitchCPLEntry &kept,const tlbentry_t tlb_index) {
+	paging.tlb.read[tlb_index]=kept.read;
+	paging.tlb.write[tlb_index]=kept.write;
+	paging.tlb.readhandler[tlb_index]=kept.readhandler;
+	paging.tlb.writehandler[tlb_index]=kept.writehandler;
+}
+
+static void PAGING_SwitchCPL_From(bool isUser,Bitu krw_from,Bitu kr_from,Bitu ur_from) {
 //	LOG_MSG("SWCPL u%d kr%d, krw%d, ur%d",
 //		isUser, paging.kro_links.used, paging.krw_links.used, paging.ure_links.used);
 	
@@ -1155,7 +1201,7 @@ void PAGING_SwitchCPL(bool isUser) {
 	// krw - same for WP1 and WP0
 	if (isUser) {
 		// sv -> us: rw -> ee 
-		for(Bitu i = 0; i < paging.krw_links.used; i++) {
+		for(Bitu i = krw_from; i < paging.krw_links.used; i++) {
 			const tlbentry_t tlb_index = paging.krw_links.entries[i];
 			paging.tlb.readhandler[tlb_index] = &exception_handler;
 			paging.tlb.writehandler[tlb_index] = &exception_handler;
@@ -1164,7 +1210,7 @@ void PAGING_SwitchCPL(bool isUser) {
 		}
 	} else {
 		// us -> sv: ee -> rw
-		for(Bitu i = 0; i < paging.krw_links.used; i++) {
+		for(Bitu i = krw_from; i < paging.krw_links.used; i++) {
 			const tlbentry_t tlb_index = paging.krw_links.entries[i];
 			const PageNum phys_page = paging.tlb.phys_page[tlb_index] & PHYSPAGE_ADDR;
 			const LinearPt lin_base = LinearPt(tlb_index << 12u);
@@ -1197,14 +1243,14 @@ void PAGING_SwitchCPL(bool isUser) {
 		// kr
 		if (isUser) {
 			// sv -> us: re -> ee 
-			for(Bitu i = 0; i < paging.kr_links.used; i++) {
+			for(Bitu i = kr_from; i < paging.kr_links.used; i++) {
 				const tlbentry_t tlb_index = paging.kr_links.entries[i];
 				paging.tlb.readhandler[tlb_index] = &exception_handler;
 				paging.tlb.read[tlb_index] = nullptr;
 			}
 		} else {
 			// us -> sv: ee -> re
-			for(Bitu i = 0; i < paging.kr_links.used; i++) {
+			for(Bitu i = kr_from; i < paging.kr_links.used; i++) {
 				const tlbentry_t tlb_index = paging.kr_links.entries[i];
 				const LinearPt lin_base = LinearPt(tlb_index << 12);
 				const PageNum phys_page = paging.tlb.phys_page[tlb_index] & PHYSPAGE_ADDR;
@@ -1221,14 +1267,14 @@ void PAGING_SwitchCPL(bool isUser) {
 		// ur
 		if (isUser) {
 			// sv -> us: rw -> re 
-			for(Bitu i = 0; i < paging.ur_links.used; i++) {
+			for(Bitu i = ur_from; i < paging.ur_links.used; i++) {
 				const tlbentry_t tlb_index = paging.ur_links.entries[i];
 				paging.tlb.writehandler[tlb_index] = &exception_handler;
 				paging.tlb.write[tlb_index] = nullptr;
 			}
 		} else {
 			// us -> sv: re -> rw
-			for(Bitu i = 0; i < paging.ur_links.used; i++) {
+			for(Bitu i = ur_from; i < paging.ur_links.used; i++) {
 				const tlbentry_t tlb_index = paging.ur_links.entries[i];
 				const PageNum phys_page = paging.tlb.phys_page[tlb_index] & PHYSPAGE_ADDR;
 				const bool dirty = (phys_page & PHYSPAGE_DIRTY) ? true : false;
@@ -1248,6 +1294,74 @@ void PAGING_SwitchCPL(bool isUser) {
 			}
 		}
 	}
+}
+
+void PAGING_SwitchCPL(bool isUser) {
+	if (!paging_keep_switchcpl) {
+		PAGING_SwitchCPL_From(isUser,0,0,0);
+		return;
+	}
+	if (isUser) {
+		// supervisor -> user: keep the entries the switch is about to change
+		if (switchcpl_kept.krw==nullptr) {
+			switchcpl_kept.krw=new SwitchCPLEntry[PAGING_LINKS];
+			switchcpl_kept.kr=new SwitchCPLEntry[PAGING_LINKS];
+			switchcpl_kept.ur=new SwitchCPLEntry[PAGING_LINKS];
+		}
+		// (and change them, as PAGING_SwitchCPL_From(true) would)
+		for (Bitu i=0;i<paging.krw_links.used;i++) {
+			const tlbentry_t tlb_index=paging.krw_links.entries[i];
+			SwitchCPL_Keep(switchcpl_kept.krw[i],tlb_index);
+			paging.tlb.readhandler[tlb_index]=&exception_handler;
+			paging.tlb.writehandler[tlb_index]=&exception_handler;
+			paging.tlb.read[tlb_index]=nullptr;
+			paging.tlb.write[tlb_index]=nullptr;
+		}
+		switchcpl_kept.krw_used=paging.krw_links.used;
+		switchcpl_kept.kr_used=switchcpl_kept.ur_used=0;
+		if (paging.wp) {
+			for (Bitu i=0;i<paging.kr_links.used;i++) {
+				const tlbentry_t tlb_index=paging.kr_links.entries[i];
+				SwitchCPL_Keep(switchcpl_kept.kr[i],tlb_index);
+				paging.tlb.readhandler[tlb_index]=&exception_handler;
+				paging.tlb.read[tlb_index]=nullptr;
+			}
+			switchcpl_kept.kr_used=paging.kr_links.used;
+		} else {
+			for (Bitu i=0;i<paging.ur_links.used;i++) {
+				const tlbentry_t tlb_index=paging.ur_links.entries[i];
+				SwitchCPL_Keep(switchcpl_kept.ur[i],tlb_index);
+				paging.tlb.writehandler[tlb_index]=&exception_handler;
+				paging.tlb.write[tlb_index]=nullptr;
+			}
+			switchcpl_kept.ur_used=paging.ur_links.used;
+		}
+		switchcpl_kept.serial=mem_handler_serial;
+		switchcpl_kept.wp=paging.wp;
+		switchcpl_kept.valid=true;
+		return;
+	}
+	// user -> supervisor
+	if (switchcpl_kept.valid && switchcpl_kept.serial==mem_handler_serial && switchcpl_kept.wp==paging.wp &&
+		switchcpl_kept.krw_used<=paging.krw_links.used &&
+		switchcpl_kept.kr_used<=paging.kr_links.used && switchcpl_kept.ur_used<=paging.ur_links.used) {
+		switchcpl_kept.valid=false;
+		// in the reverse order of keeping them: a page can be in a list more
+		// than once (or in two lists), and only the first one kept is from
+		// before the page was changed
+		for (Bitu i=switchcpl_kept.ur_used;i>0;i--)
+			SwitchCPL_PutBack(switchcpl_kept.ur[i-1],paging.ur_links.entries[i-1]);
+		for (Bitu i=switchcpl_kept.kr_used;i>0;i--)
+			SwitchCPL_PutBack(switchcpl_kept.kr[i-1],paging.kr_links.entries[i-1]);
+		for (Bitu i=switchcpl_kept.krw_used;i>0;i--)
+			SwitchCPL_PutBack(switchcpl_kept.krw[i-1],paging.krw_links.entries[i-1]);
+		// pages linked while in user mode are worked out as before
+		PAGING_SwitchCPL_From(false,switchcpl_kept.krw_used,
+			paging.wp ? switchcpl_kept.kr_used : 0,paging.wp ? 0 : switchcpl_kept.ur_used);
+		return;
+	}
+	switchcpl_kept.valid=false;
+	PAGING_SwitchCPL_From(false,0,0,0);
 }
 
 #define USERWRITE_PROHIBITED			((cpu.cpl&cpu.mpl)==3)
@@ -1456,6 +1570,10 @@ void PAGING_Init() {
 	LOG(LOG_MISC,LOG_DEBUG)("Initializing paging system (CPU linear -> physical mapping system)");
 
 	/* Setup default Page Directory, force it to update */
+	{
+		const Section_prop * const section=static_cast<Section_prop *>(control->GetSection("cpu"));
+		if (section!=NULL) paging_keep_switchcpl=section->Get_bool("paging keep ring switch entries");
+	}
 	paging.enabled=false;
 	paging.wp=false;
 	PAGING_InitTLB();
@@ -1488,6 +1606,7 @@ void POD_Save_CPU_Paging( std::ostream& stream )
 
 void POD_Load_CPU_Paging( std::istream& stream )
 {
+	SwitchCPL_Forget();
 	READ_POD( &paging.cr3, paging.cr3 );
 	READ_POD( &paging.cr2, paging.cr2 );
 //	READ_POD( &paging.wp, paging.wp );

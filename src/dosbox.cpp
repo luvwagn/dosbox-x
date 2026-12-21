@@ -3163,6 +3163,10 @@ void DOSBOX_SetupConfigSections(void) {
     Pbool = secprop->Add_bool("dynrec return cache",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a near RET finds the block to continue with in a small table\n"
                     "and jumps to it, instead of returning to the dispatcher. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("paging keep ring switch entries",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Paging: the page mappings that a switch to user mode takes away are kept and put back on the\n"
+                    "switch back to supervisor mode, instead of being worked out again from the page handlers on\n"
+                    "every ring switch. Turn off to rule it out when a protected-mode operating system misbehaves.");
     Pbool = secprop->Add_bool("dynrec nonrecursive page fault",Property::Changeable::OnlyAtStart,true);
     Pbool->Set_help("Dynamic recompiler (dynamic_rec, ARM hosts): a page fault in a function called from generated code\n"
                     "(string instructions, PUSHA, FPU operands, far calls ...) is raised for the instruction, which is\n"
