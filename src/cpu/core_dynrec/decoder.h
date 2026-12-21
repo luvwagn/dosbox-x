@@ -203,6 +203,19 @@ static bool drc_call_is_pure(void *func) {
 		(void*)(uintptr_t)mem_writew_checked_drc,
 		(void*)(uintptr_t)mem_writed_checked_drc,
 		(void*)(uintptr_t)DynRunException,
+		(void*)(uintptr_t)dynrec_bt,
+		(void*)(uintptr_t)dynrec_bts,
+		(void*)(uintptr_t)dynrec_btr,
+		(void*)(uintptr_t)dynrec_btc,
+		(void*)(uintptr_t)dynrec_bt_ea_word,
+		(void*)(uintptr_t)dynrec_bt_ea_dword,
+		(void*)(uintptr_t)dynrec_setcc,
+		(void*)(uintptr_t)dynrec_bsf,
+		(void*)(uintptr_t)dynrec_bsr_word,
+		(void*)(uintptr_t)dynrec_bsr_dword,
+		(void*)(uintptr_t)dynrec_cmpxchg_byte,
+		(void*)(uintptr_t)dynrec_cmpxchg_word,
+		(void*)(uintptr_t)dynrec_cmpxchg_dword,
 		// the FPU's checks and its operations on its own registers
 		(void*)(uintptr_t)FPU_CoprocessorException,
 		(void*)(uintptr_t)FPU_NumericException,
@@ -488,6 +501,36 @@ restart_prefix:
 					dyn_set_byte_on_condition((BranchTypes)(dual_code&0xf));
 					AcquireFlags(FMASK_TEST);
 					break; */
+
+				// conditional byte set instructions
+				case 0x90:case 0x91:case 0x92:case 0x93:case 0x94:case 0x95:case 0x96:case 0x97:
+				case 0x98:case 0x99:case 0x9a:case 0x9b:case 0x9c:case 0x9d:case 0x9e:case 0x9f:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_386) goto illegalopcode;
+					dyn_setcc(dual_code&0xf);
+					break;
+
+				// bit tests
+				case 0xa3:case 0xab:case 0xb3:case 0xbb:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_386) goto illegalopcode;
+					if (!dyn_bt_ev_gv((dual_code>>3)&3)) goto illegalopcode;
+					break;
+				case 0xba:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_386) goto illegalopcode;
+					if (!dyn_bt_ev_ib()) goto illegalopcode;
+					break;
+				case 0xbc:case 0xbd:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_386) goto illegalopcode;
+					dyn_bsx_gv_ev(dual_code==0xbd);
+					break;
+
+				case 0xb0:case 0xb1:
+					if (CPU_ArchitectureType<((dual_code==0xb1 && decode.big_op) ? CPU_ARCHTYPE_486NEW : CPU_ARCHTYPE_486OLD)) goto illegalopcode;
+					dyn_cmpxchg(dual_code==0xb0);
+					break;
+				case 0xc0:case 0xc1:
+					if (CPU_ArchitectureType<CPU_ARCHTYPE_486OLD) goto illegalopcode;
+					dyn_xadd(dual_code==0xc0);
+					break;
 
 				// push/pop segment registers
 				case 0xa0:dyn_push_seg(DRC_SEG_FS);break;

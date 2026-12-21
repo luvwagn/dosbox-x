@@ -1945,6 +1945,119 @@ static void DRC_CALL_CONV dynrec_stc(void) {
 	FillFlags();
 	SETFLAGBIT(CF,true);
 }
+// BT, BTS, BTR, BTC: the bit (0..31, the caller has masked it) goes to the
+// carry flag and nothing else changes in the flags, as in the normal core;
+// the last three return the value with the bit changed
+static void DRC_CALL_CONV dynrec_bt(uint32_t value,uint32_t bit) DRC_FC;
+static void DRC_CALL_CONV dynrec_bt(uint32_t value,uint32_t bit) {
+	FillFlags();
+	SETFLAGBIT(CF,(value>>bit)&1u);
+}
+static uint32_t DRC_CALL_CONV dynrec_bts(uint32_t value,uint32_t bit) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bts(uint32_t value,uint32_t bit) {
+	FillFlags();
+	SETFLAGBIT(CF,(value>>bit)&1u);
+	return value|(1u<<bit);
+}
+static uint32_t DRC_CALL_CONV dynrec_btr(uint32_t value,uint32_t bit) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_btr(uint32_t value,uint32_t bit) {
+	FillFlags();
+	SETFLAGBIT(CF,(value>>bit)&1u);
+	return value&~(1u<<bit);
+}
+static uint32_t DRC_CALL_CONV dynrec_btc(uint32_t value,uint32_t bit) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_btc(uint32_t value,uint32_t bit) {
+	FillFlags();
+	SETFLAGBIT(CF,(value>>bit)&1u);
+	return value^(1u<<bit);
+}
+// with the bit number in a register and the operand in memory, the number
+// also selects the word (dword) of memory
+static uint32_t DRC_CALL_CONV dynrec_bt_ea_word(uint32_t ea,uint32_t index) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bt_ea_word(uint32_t ea,uint32_t index) {
+	return ea+(uint32_t)((((int16_t)index)>>4)*2);
+}
+static uint32_t DRC_CALL_CONV dynrec_bt_ea_dword(uint32_t ea,uint32_t index) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bt_ea_dword(uint32_t ea,uint32_t index) {
+	return ea+(uint32_t)((((int32_t)index)>>5)*4);
+}
+
+// SETcc: 1 when the condition (the low four bits of the opcode) holds
+static uint32_t DRC_CALL_CONV dynrec_setcc(uint32_t cc) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_setcc(uint32_t cc) {
+	bool is;
+	switch (cc>>1) {
+		case 0: is=get_OF()!=0; break;
+		case 1: is=get_CF()!=0; break;
+		case 2: is=get_ZF()!=0; break;
+		case 3: is=get_CF()!=0 || get_ZF()!=0; break;
+		case 4: is=get_SF()!=0; break;
+		case 5: is=get_PF()!=0; break;
+		case 6: is=(get_SF()!=0)!=(get_OF()!=0); break;
+		default: is=get_ZF()!=0 || ((get_SF()!=0)!=(get_OF()!=0)); break;
+	}
+	return (is!=((cc&1u)!=0)) ? 1u : 0u;
+}
+
+// BSF, BSR: the zero flag says whether the value was 0, in which case the
+// target ('old') stays; the other flags are kept as they are
+static uint32_t DRC_CALL_CONV dynrec_bsf(uint32_t value,uint32_t old) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bsf(uint32_t value,uint32_t old) {
+	FillFlags();
+	if (value==0) { SETFLAGBIT(ZF,true); return old; }
+	uint32_t result=0;
+	while ((value&1u)==0) { result++; value>>=1; }
+	SETFLAGBIT(ZF,false);
+	return result;
+}
+static uint32_t DRC_CALL_CONV dynrec_bsr_word(uint32_t value,uint32_t old) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bsr_word(uint32_t value,uint32_t old) {
+	FillFlags();
+	value&=0xffffu;
+	if (value==0) { SETFLAGBIT(ZF,true); return old; }
+	uint32_t result=15;
+	while ((value&0x8000u)==0) { result--; value<<=1; }
+	SETFLAGBIT(ZF,false);
+	return result;
+}
+static uint32_t DRC_CALL_CONV dynrec_bsr_dword(uint32_t value,uint32_t old) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_bsr_dword(uint32_t value,uint32_t old) {
+	FillFlags();
+	if (value==0) { SETFLAGBIT(ZF,true); return old; }
+	uint32_t result=31;
+	while ((value&0x80000000u)==0) { result--; value<<=1; }
+	SETFLAGBIT(ZF,false);
+	return result;
+}
+
+// CMPXCHG: returns what is to be written to the target (which is always
+// written), sets the zero flag and loads the accumulator as the normal core
+// does
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_byte(uint32_t dest,uint32_t src) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_byte(uint32_t dest,uint32_t src) {
+	FillFlags();
+	if ((uint8_t)dest==reg_al) { SETFLAGBIT(ZF,true); return src; }
+	reg_al=(uint8_t)dest;
+	SETFLAGBIT(ZF,false);
+	return dest;
+}
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_word(uint32_t dest,uint32_t src) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_word(uint32_t dest,uint32_t src) {
+	FillFlags();
+	if ((uint16_t)dest==reg_ax) { SETFLAGBIT(ZF,true); return src; }
+	reg_ax=(uint16_t)dest;
+	SETFLAGBIT(ZF,false);
+	return dest;
+}
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_dword(uint32_t dest,uint32_t src) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_cmpxchg_dword(uint32_t dest,uint32_t src) {
+	FillFlags();
+	if (dest==reg_eax) { SETFLAGBIT(ZF,true); return src; }
+	reg_eax=dest;
+	SETFLAGBIT(ZF,false);
+	return dest;
+}
+
 static void DRC_CALL_CONV dynrec_cld(void) DRC_FC;
 static void DRC_CALL_CONV dynrec_cld(void) {
 	SETFLAGBIT(DF,false);

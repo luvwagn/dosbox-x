@@ -1483,7 +1483,8 @@ static void drc_track_flags(Bitu opcode) {
 		case 0xc6: case 0xc7:								// mov rm,imm
 			neutral=true; break;
 		case 0x0f:
-			neutral=(drc_dual_code==0xb6 || drc_dual_code==0xb7 || drc_dual_code==0xbe || drc_dual_code==0xbf);	// movzx, movsx
+			neutral=(drc_dual_code==0xb6 || drc_dual_code==0xb7 || drc_dual_code==0xbe || drc_dual_code==0xbf	// movzx, movsx
+				|| (drc_dual_code>=0x90 && drc_dual_code<=0x9f));	// setcc
 			break;
 		default:
 			neutral=false; break;

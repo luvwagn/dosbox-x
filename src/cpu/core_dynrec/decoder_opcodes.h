@@ -384,6 +384,188 @@ static void dyn_movx_ev_gw(bool sign) {
 }
 
 
+// SETcc Eb
+static void dyn_setcc(Bitu cc) {
+	dyn_get_modrm();
+	AcquireFlags(FMASK_TEST);
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		gen_protect_addr_reg();
+		gen_call_function_I(dynrec_setcc,cc);
+		gen_restore_addr_reg();
+		dyn_write_byte(FC_ADDR,FC_RETOP);
+	} else {
+		gen_call_function_I(dynrec_setcc,cc);
+		MOV_REG_BYTE_FROM_HOST_REG_LOW(FC_RETOP,decode.modrm.rm&3,(decode.modrm.rm>>2)&1);
+	}
+}
+
+// the call for BT (0), BTS (1), BTR (2) or BTC (3) with the value in FC_OP1
+// and the bit number in FC_OP2
+static void dyn_bt_gencall(Bitu which) {
+	switch (which) {
+		case 0: gen_call_function_raw(dynrec_bt); break;
+		case 1: gen_call_function_raw(dynrec_bts); break;
+		case 2: gen_call_function_raw(dynrec_btr); break;
+		default: gen_call_function_raw(dynrec_btc); break;
+	}
+}
+
+// BT/BTS/BTR/BTC Ev,Ib (0F BA /4../7); false: not one of these, nothing made
+static bool dyn_bt_ev_ib(void) {
+	dyn_get_modrm();
+	if (decode.modrm.reg<4) return false;
+	const Bitu which=decode.modrm.reg-4;
+	AcquireFlags(FMASK_TEST);
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		const uint8_t bit=decode_fetchb()&(decode.big_op ? 31 : 15);
+		if (which!=0) {
+			gen_protect_addr_reg();
+			drc_read_rmw=true;
+		}
+		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+		gen_mov_dword_to_reg_imm(FC_OP2,bit);
+		dyn_bt_gencall(which);
+		if (which!=0) {
+			gen_restore_addr_reg();
+			dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
+		}
+	} else {
+		const uint8_t bit=decode_fetchb()&(decode.big_op ? 31 : 15);
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
+		gen_mov_dword_to_reg_imm(FC_OP2,bit);
+		dyn_bt_gencall(which);
+		if (which!=0) MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.rm,decode.big_op);
+	}
+	return true;
+}
+
+// BT/BTS/BTR/BTC Ev,Gv; false: left to the normal core, nothing made
+static bool dyn_bt_ev_gv(Bitu which) {
+	dyn_get_modrm();
+	// the normal core wraps the address inside 64K here: left to it
+	if (decode.modrm.mod<3 && !decode.big_addr) return false;
+	AcquireFlags(FMASK_TEST);
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		// the bit number also selects the word of memory
+		gen_mov_regs(FC_OP1,FC_ADDR);
+		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+		if (decode.big_op) gen_call_function_raw(dynrec_bt_ea_dword);
+		else gen_call_function_raw(dynrec_bt_ea_word);
+		gen_mov_regs(FC_ADDR,FC_RETOP);
+		if (which!=0) {
+			gen_protect_addr_reg();
+			drc_read_rmw=true;
+		}
+		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+		gen_and_imm(FC_OP2,decode.big_op ? 31 : 15);
+		dyn_bt_gencall(which);
+		if (which!=0) {
+			gen_restore_addr_reg();
+			dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
+		}
+	} else {
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
+		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+		gen_and_imm(FC_OP2,decode.big_op ? 31 : 15);
+		dyn_bt_gencall(which);
+		if (which!=0) MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.rm,decode.big_op);
+	}
+	return true;
+}
+
+// BSF/BSR Gv,Ev
+static void dyn_bsx_gv_ev(bool reverse) {
+	dyn_get_modrm();
+	AcquireFlags(FMASK_TEST);
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+	} else {
+		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
+	}
+	if (!decode.big_op) gen_extend_word(false,FC_OP1);
+	MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+	if (!reverse) gen_call_function_raw(dynrec_bsf);
+	else if (decode.big_op) gen_call_function_raw(dynrec_bsr_dword);
+	else gen_call_function_raw(dynrec_bsr_word);
+	MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
+}
+
+// CMPXCHG Eb,Gb / Ev,Gv
+static void dyn_cmpxchg(bool byte) {
+	dyn_get_modrm();
+	AcquireFlags(FMASK_TEST);
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		gen_protect_addr_reg();
+		drc_read_rmw=true;
+		if (byte) dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
+		else dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+	} else {
+		if (byte) MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP1,decode.modrm.rm&3,(decode.modrm.rm>>2)&1);
+		else MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
+	}
+	if (byte) {
+		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP2,decode.modrm.reg&3,(decode.modrm.reg>>2)&1);
+		gen_call_function_raw(dynrec_cmpxchg_byte);
+	} else {
+		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+		if (decode.big_op) gen_call_function_raw(dynrec_cmpxchg_dword);
+		else gen_call_function_raw(dynrec_cmpxchg_word);
+	}
+	if (decode.modrm.mod<3) {
+		gen_restore_addr_reg();
+		if (byte) dyn_write_byte(FC_ADDR,FC_RETOP);
+		else dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
+	} else {
+		if (byte) MOV_REG_BYTE_FROM_HOST_REG_LOW(FC_RETOP,decode.modrm.rm&3,(decode.modrm.rm>>2)&1);
+		else MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.rm,decode.big_op);
+	}
+}
+
+// XADD Eb,Gb / Ev,Gv: an ADD whose source register gets the old target
+static void dyn_xadd(bool byte) {
+	dyn_get_modrm();
+	if (decode.modrm.mod<3) {
+		dyn_fill_ea(FC_ADDR);
+		gen_protect_addr_reg();
+		drc_read_rmw=true;
+		if (byte) dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
+		else dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
+	} else {
+		if (byte) MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP1,decode.modrm.rm&3,(decode.modrm.rm>>2)&1);
+		else MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
+	}
+	gen_protect_reg(FC_OP1);
+	if (byte) {
+		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP2,decode.modrm.reg&3,(decode.modrm.reg>>2)&1);
+		dyn_dop_byte_gencall(DOP_ADD);
+	} else {
+		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
+		dyn_dop_word_gencall(DOP_ADD,decode.big_op);
+	}
+	// (bytes are stored from FC_RETOP only: not every host can store the low
+	// byte of the other registers)
+	if (decode.modrm.mod<3) {
+		gen_restore_addr_reg();
+		if (byte) dyn_write_byte(FC_ADDR,FC_RETOP);
+		else dyn_write_word(FC_ADDR,FC_RETOP,decode.big_op);
+	} else {
+		if (byte) MOV_REG_BYTE_FROM_HOST_REG_LOW(FC_RETOP,decode.modrm.rm&3,(decode.modrm.rm>>2)&1);
+		else MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.rm,decode.big_op);
+		// with one register as both, the sum is what stays
+		if (decode.modrm.rm==decode.modrm.reg) return;
+	}
+	gen_restore_reg(FC_OP1,FC_RETOP);
+	if (byte) MOV_REG_BYTE_FROM_HOST_REG_LOW(FC_RETOP,decode.modrm.reg&3,(decode.modrm.reg>>2)&1);
+	else MOV_REG_WORD_FROM_HOST_REG(FC_RETOP,decode.modrm.reg,decode.big_op);
+}
+
+
 static void dyn_mov_ev_seg(void) {
 	dyn_get_modrm();
 	MOV_SEG_VAL_TO_HOST_REG(FC_OP1,decode.modrm.reg);
