@@ -34,6 +34,7 @@
 #include "logging.h"
 #include "mem.h"
 #include "pic.h"
+#include "control.h"
 #if C_FPU_X86
 #include "fpu_x86_assembly.h"
 #endif
@@ -45,6 +46,77 @@ namespace {
 constexpr double X87_TRIG_ARG_LIMIT = 0x1p63; // 2^63
 
 } // namespace
+
+#if defined(C_AAR) && !defined(HAS_LONG_DOUBLE) && !C_FPU_X86
+/* dosbox-x-aar: a short way through the common case of the common operations.
+ *
+ * Without an 80-bit host type every operation here checks its inputs through
+ * a dozen helper calls, clears and tests the host's exception flags, and
+ * loads and stores go through the software 80-bit format: about 500 ARM
+ * cycles per x87 operation on a Cortex-A9. With [cpu] fpu fast path=true,
+ * when every exception is masked and the operands are valid, already held as
+ * doubles, and ordinary numbers (zero or normal: no NaN, infinity or
+ * denormal), and so is the result, the operation is done directly on the
+ * doubles; anything else falls through to the exact code below, unchanged.
+ * The differences from that code: the precision (inexact) flag and C1 are
+ * not updated by the fast operations. */
+#define FPU_FAST_PATH 1
+bool fpu_fast_path = false;
+
+static inline bool fpu_plain(const FPU_Reg_64 &r) {
+    const uint32_t e = (uint32_t)(r.raw >> 52) & 0x7FFu;
+    return (e != 0u && e != 0x7FFu) || (r.raw << 1) == 0u;
+}
+static inline bool fpu_plain(const FPU_Reg_32 &r) {
+    const uint32_t e = (r.raw >> 23) & 0xFFu;
+    return (e != 0u && e != 0xFFu) || (r.raw << 1) == 0u;
+}
+static inline bool fpu_fast_on() {
+    return fpu_fast_path && (fpu.cw.reg & 0x3Fu) == 0x3Fu;
+}
+static inline bool fpu_fast_reg(int op) {
+    return fpu.regvalid[op] && !fpu.use80[op] && fpu_plain(fpu.regs[op]) &&
+           !(op == 8 && fpu.ea_denormal);
+}
+/* st(op1) = result when it is an ordinary number */
+static inline bool fpu_fast_result(int op1, double v) {
+    FPU_Reg_64 r;
+    r.v = v;
+    if (!fpu_plain(r)) return false;
+    fpu.regs[op1] = r;
+    fpu.use80[op1] = false;
+    return true;
+}
+/* push an ordinary double; false when the stack slot is in use */
+static inline bool fpu_fast_push(double v) {
+    const auto top = (TOP - 1) & 7;
+    if (fpu.regvalid[top]) return false;
+    TOP = top;
+    fpu.regs[top].v = v;
+    fpu.use80[top] = false;
+    fpu.regvalid[top] = true;
+    fpu.sw.C1 = 0;
+    return true;
+}
+#define FPU_FAST_ARITH(expr, extra) \
+    if (fpu_fast_on() && fpu_fast_reg(op1) && fpu_fast_reg(op2)) { \
+        const double a = fpu.regs[op1].v, b = fpu.regs[op2].v; \
+        (void)a; (void)b; \
+        if ((extra) && fpu_fast_result(op1, (expr))) return; \
+    }
+#define FPU_FAST_COMPARE() \
+    if (fpu_fast_on() && fpu_fast_reg(op1) && fpu_fast_reg(op2)) { \
+        const double a = fpu.regs[op1].v, b = fpu.regs[op2].v; \
+        fpu.sw.C1 = 0; \
+        fpu.sw.C3 = a == b; \
+        fpu.sw.C2 = 0; \
+        fpu.sw.C0 = a < b; \
+        return; \
+    }
+#else
+#define FPU_FAST_ARITH(expr, extra)
+#define FPU_FAST_COMPARE()
+#endif
 
 static void fpu_GetRegister80(int reg, FPU_Reg_80& value)
 {
@@ -92,6 +164,18 @@ void fpu_Push(const FPU_Reg_80& input)
 #ifndef HAS_LONG_DOUBLE
     fpu.use80[TOP] = true;
     fpu.regs[TOP].v = float80::convertToDouble(val);
+#ifdef FPU_FAST_PATH
+    // A value that is exactly an ordinary double (1.0 from FLD1, an integer,
+    // a loaded float) need not stay in the 80-bit form, which would keep
+    // every operation that uses it on the exact path.
+    if (fpu_fast_path && fpu_plain(fpu.regs[TOP])) {
+        FPU_Reg_80 back = {};
+        FPU_Reg_64 source = {};
+        source.raw = fpu.regs[TOP].raw;
+        float80::convertFrom(back, source);
+        if (back.raw.l == val.raw.l && back.raw.h == val.raw.h) fpu.use80[TOP] = false;
+    }
+#endif
 #endif
 }
 
@@ -162,6 +246,7 @@ void FPU_F2XM1()
 
 void FPU_FADD(int op1, int op2)
 {
+    FPU_FAST_ARITH(a + b, true)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if (fpu_detail::InputIsInfinity(op1) &&
@@ -315,6 +400,7 @@ void FPU_FCMOV_U  (Bitu dst, Bitu src) { if (TFLG_P)   FPU_FST(src, dst); }
 
 void FPU_FCOM(int op1, int op2)
 {
+    FPU_FAST_COMPARE()
     fpu_detail::Compare(op1, op2, true);
 }
 
@@ -374,6 +460,7 @@ void FPU_FCOS()
 
 void FPU_FDIV(int op1, int op2)
 {
+    FPU_FAST_ARITH(a / b, b != 0.0)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if ((fpu_detail::InputIsZero(op1) &&
@@ -419,6 +506,7 @@ void FPU_FDIV_EA(int op1)
 
 void FPU_FDIVR(int op1, int op2)
 {
+    FPU_FAST_ARITH(b / a, a != 0.0)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if ((fpu_detail::InputIsZero(op1) &&
@@ -485,6 +573,9 @@ void FPU_FINIT()
 
 void FPU_FLD(int src)
 {
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_fast_reg(src) && fpu_fast_push(fpu.regs[src].v)) return;
+#endif
     fpu.sw.C1 = 0;
     fpu_detail::StackValid(src);
 
@@ -497,6 +588,9 @@ void FPU_FLD_F32(PhysPt addr)
 {
     FPU_Reg_32 val;
     val.raw = mem_readd(addr);
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_plain(val) && fpu_fast_push(static_cast<double>(val.v))) return;
+#endif
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
@@ -511,6 +605,9 @@ void FPU_FLD_F32_EA(PhysPt addr)
 #else
     fpu.regs[8].v = static_cast<double>(val.v);
     fpu.use80[8] = false;
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_path && fpu_plain(val)) return; // nothing reads the 80-bit copy while use80 is false
+#endif
     float80::convertFrom(fpu.regs_80[8], val); // the C_FPU_X86 core computes from the 80-bit copy
 #endif
     if (IsSNaN(val)) {
@@ -523,6 +620,9 @@ void FPU_FLD_F64(PhysPt addr)
 {
     FPU_Reg_64 val;
     val.raw = mem_readq(addr);
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_plain(val) && fpu_fast_push(val.v)) return;
+#endif
     fpu.sw.C1 = 0;
     fpu_PushReal(val);
 }
@@ -537,6 +637,9 @@ void FPU_FLD_F64_EA(PhysPt addr)
 #else
     fpu.regs[8].v = val.v;
     fpu.use80[8] = false;
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_path && fpu_plain(val)) return;
+#endif
     float80::convertFrom(fpu.regs_80[8], val); // see FPU_FLD_F32_EA
 #endif
     if (IsSNaN(val)) {
@@ -558,6 +661,9 @@ void FPU_FLD_I16(PhysPt addr)
 {
     FPU_Reg_80 val;
     int64_t integer = static_cast<int16_t>(mem_readw(addr));
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_fast_push(static_cast<double>(integer))) return;
+#endif
     float80::convertFrom(val, integer);
     fpu.sw.C1 = 0;
     fpu_Push(val);
@@ -567,6 +673,13 @@ void FPU_FLD_I16_EA(PhysPt addr)
 {
     int64_t integer = static_cast<int16_t>(mem_readw(addr));
     fpu.ea_denormal = false;
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_path) { // exact in a double
+        fpu.regs[8].v = static_cast<double>(integer);
+        fpu.use80[8] = false;
+        return;
+    }
+#endif
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
     fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
@@ -578,6 +691,9 @@ void FPU_FLD_I32(PhysPt addr)
 {
     FPU_Reg_80 val;
     int64_t integer = static_cast<int32_t>(mem_readd(addr));
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_fast_push(static_cast<double>(integer))) return;
+#endif
     float80::convertFrom(val, integer);
     fpu.sw.C1 = 0;
     fpu_Push(val);
@@ -587,6 +703,13 @@ void FPU_FLD_I32_EA(PhysPt addr)
 {
     int64_t integer = static_cast<int32_t>(mem_readd(addr));
     fpu.ea_denormal = false;
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_path) { // exact in a double
+        fpu.regs[8].v = static_cast<double>(integer);
+        fpu.use80[8] = false;
+        return;
+    }
+#endif
     float80::convertFrom(fpu.regs_80[8], integer);
 #ifndef HAS_LONG_DOUBLE
     fpu.regs[8].v = float80::convertToDouble(fpu.regs_80[8]);
@@ -762,6 +885,7 @@ void FPU_FLDZ()
 
 void FPU_FMUL(int op1, int op2)
 {
+    FPU_FAST_ARITH(a * b, true)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if ((fpu_detail::InputIsZero(op1) &&
@@ -1266,6 +1390,18 @@ void FPU_FSAVE(PhysPt addr, bool op16)
 
 void FPU_FST_F32(PhysPt addr)
 {
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_fast_reg(TOP) && (fpu.cw.reg & 0x0C00u) == 0u) { // round to nearest
+        FPU_Reg_32 r;
+        r.v = static_cast<float>(fpu.regs[TOP].v);
+        // an ordinary float, and no underflow to zero
+        if (fpu_plain(r) && ((r.raw << 1) != 0u || fpu.regs[TOP].v == 0.0)) {
+            fpu.sw.C1 = 0;
+            mem_writed(addr, r.raw);
+            return;
+        }
+    }
+#endif
     fpu_detail::StackValid(TOP);
 
     FPU_Reg_32 result = {};
@@ -1300,6 +1436,13 @@ void FPU_FST_F32(PhysPt addr)
 
 void FPU_FST_F64(PhysPt addr)
 {
+#ifdef FPU_FAST_PATH
+    if (fpu_fast_on() && fpu_fast_reg(TOP)) {
+        fpu.sw.C1 = 0;
+        mem_writeq(addr, fpu.regs[TOP].raw);
+        return;
+    }
+#endif
     fpu_detail::StackValid(TOP);
 
     FPU_Reg_64 result = {};
@@ -1334,8 +1477,35 @@ void FPU_FST_F80(PhysPt addr)
     fpu_StoreRegister80(addr, TOP);
 }
 
+#ifdef FPU_FAST_PATH
+/* ST(0) as an integer by the rounding control; false when out of [lo, hi] */
+static inline bool fpu_fast_int(double lo, double hi, int32_t &out) {
+    if (!(fpu_fast_on() && fpu_fast_reg(TOP))) return false;
+    double v = fpu.regs[TOP].v;
+    switch ((fpu.cw.reg >> 10) & 3u) {
+        case 0: v = std::nearbyint(v); break; // host mode is round to nearest even
+        case 1: v = std::floor(v); break;
+        case 2: v = std::ceil(v); break;
+        default: v = std::trunc(v); break;
+    }
+    if (!(v >= lo && v <= hi)) return false;
+    out = static_cast<int32_t>(v);
+    return true;
+}
+#endif
+
 void FPU_FST_I16(PhysPt addr)
 {
+#ifdef FPU_FAST_PATH
+    {
+        int32_t i;
+        if (fpu_fast_int(-32768.0, 32767.0, i)) {
+            fpu.sw.C1 = 0;
+            mem_writew(addr, static_cast<uint16_t>(i));
+            return;
+        }
+    }
+#endif
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
     fpu_GetST80(value);
@@ -1372,6 +1542,16 @@ void FPU_FISTTP_I16(PhysPt addr)
 
 void FPU_FST_I32(PhysPt addr)
 {
+#ifdef FPU_FAST_PATH
+    {
+        int32_t i;
+        if (fpu_fast_int(-2147483648.0, 2147483647.0, i)) {
+            fpu.sw.C1 = 0;
+            mem_writed(addr, static_cast<uint32_t>(i));
+            return;
+        }
+    }
+#endif
     fpu_detail::StackValid(TOP);
     FPU_Reg_80 value = {};
     fpu_GetST80(value);
@@ -1440,6 +1620,7 @@ void FPU_FISTTP_I64(PhysPt addr)
 
 void FPU_FSUB(int op1, int op2)
 {
+    FPU_FAST_ARITH(a - b, true)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if (fpu_detail::InputIsInfinity(op1) &&
@@ -1475,6 +1656,7 @@ void FPU_FSUB_EA(int op1)
 
 void FPU_FSUBR(int op1, int op2)
 {
+    FPU_FAST_ARITH(b - a, true)
     if (fpu_detail::CheckInputs(op1, op2)) return;
 
     if (fpu_detail::InputIsInfinity(op1) &&
@@ -1524,6 +1706,7 @@ void FPU_FTST()
 
 void FPU_FUCOM(int op1, int op2)
 {
+    FPU_FAST_COMPARE()
     fpu_detail::Compare(op1, op2, false);
 }
 
@@ -2686,6 +2869,13 @@ void FPU_Init() {
 
 	FPU_Selftest();
 	FPU_FINIT();
+#ifdef FPU_FAST_PATH
+	{
+		Section_prop *section = static_cast<Section_prop *>(control->GetSection("cpu"));
+		fpu_fast_path = section != NULL && section->Get_bool("fpu fast path");
+		if (fpu_fast_path) LOG_MSG("FPU: fast path for ordinary numbers");
+	}
+#endif
 
     // Don't trigger any exceptions on the host
     fenv_t tmp;

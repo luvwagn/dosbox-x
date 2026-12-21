@@ -3137,6 +3137,12 @@ void DOSBOX_SetupConfigSections(void) {
     /* I would like "auto" as the default so FPU emulation is enabled for 486 or higher, disabled for 386 and lower.
      * However it is better to always emulate the FPU (default "true") like DOSBox SVN to remain compatible with
      * existing dosbox.conf files. */
+#ifdef C_AAR
+    Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"
+                    "double precision when all FPU exceptions are masked. Much faster on ARM; the\n"
+                    "precision (inexact) flag is then not updated. Other cases use the exact code.");
+#endif
     Pstring = secprop->Add_string("fpu",Property::Changeable::Always,"true");
     Pstring->Set_help("Enable FPU emulation");
     Pstring->Set_values(fpu_settings);
