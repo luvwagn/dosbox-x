@@ -829,14 +829,95 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,uint32_t val) {
 
 // functions that enable access to the memory
 
+#if defined(C_AAR) && (C_TARGETCPU == ARMV7LE)
+/* dosbox-x-aar: the common case of a memory access, an ordinary page that
+ * the TLB maps straight to host memory, is done in the generated ARM code;
+ * only other pages (VGA, ROM, pages holding translated code, page faults)
+ * call the mem_*_checked_drc functions. Those functions take the same
+ * TLB-mapped path when the entry is non-zero, so the result is the same,
+ * without about 30 cycles of call and return per x86 memory access.
+ * An access that crosses a page boundary also takes the call. */
+#define DRC_INLINE_TLB 1
+#define ARMI_LDR_REG(rt, rn, rm)  (0xe7900000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_LDRB_REG(rt, rn, rm) (0xe7d00000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_LDRH_REG(rt, rn, rm) (0xe19000b0u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_STR_REG(rt, rn, rm)  (0xe7800000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_STRB_REG(rt, rn, rm) (0xe7c00000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_STRH_REG(rt, rn, rm) (0xe18000b0u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define ARMI_EOR_REG(rd, rn, rm)  (0xe0200000u + ((rd) << 12) + ((rn) << 16) + (rm))
+#define ARMI_MOVS_LSR(rd, rm, sh) (0xe1b00020u + ((rd) << 12) + (rm) + ((sh) << 7))
+#define ARMI_LDR_REG_LSL(rt, rn, rm, sh) (0xe7900000u + ((rt) << 12) + ((rn) << 16) + (rm) + ((sh) << 7))
+
+static bool drc_inline_ok(HostReg a, HostReg b) {
+	return a != temp1 && a != temp2 && b != temp1 && b != temp2;
+}
+
+/* Emits the TLB lookup for reg_addr; leaves the host base in temp1 and
+ * returns the positions of the branches to the slow path (0 when unused). */
+static void drc_inline_lookup(HostReg reg_addr, Bitu size, bool write,
+                              uint32_t *to_slow_cross, uint32_t *to_slow_null) {
+	*to_slow_cross = 0;
+	if (size > 1) {
+		/* crosses a page when bit 12 or above differs from the last byte's */
+		cache_addd( ADD_IMM(temp1, reg_addr, size - 1, 0) );
+		cache_addd( ARMI_EOR_REG(temp1, temp1, reg_addr) );
+		cache_addd( ARMI_MOVS_LSR(temp1, temp1, 12) );
+		cache_addd( BNE_FWD(0) );
+		*to_slow_cross = (uint32_t)cache.pos - 4;
+	}
+	gen_mov_dword_to_reg_imm(temp2, write ? (uint32_t)&paging.tlb.write[0] : (uint32_t)&paging.tlb.read[0]);
+	cache_addd( MOV_REG_LSR_IMM(temp1, reg_addr, 12) );
+	cache_addd( ARMI_LDR_REG_LSL(temp1, temp2, temp1, 2) );
+	cache_addd( CMP_IMM(temp1, 0, 0) );
+	cache_addd( BEQ_FWD(0) );
+	*to_slow_null = (uint32_t)cache.pos - 4;
+}
+
+static uint32_t drc_inline_skip_slow(uint32_t to_slow_cross, uint32_t to_slow_null) {
+	cache_addd( B_FWD(0) );
+	const uint32_t to_done = (uint32_t)cache.pos - 4;
+	if (to_slow_cross) gen_fill_branch(to_slow_cross);
+	gen_fill_branch(to_slow_null);
+	return to_done;
+}
+#endif
+
 // read a byte from a given address and store it in reg_dst
 static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
+#ifdef DRC_INLINE_TLB
+	if (drc_inline_ok(reg_addr, reg_dst)) {
+		uint32_t cross, null;
+		drc_inline_lookup(reg_addr, 1, false, &cross, &null);
+		cache_addd( ARMI_LDRB_REG(reg_dst, temp1, reg_addr) );
+		const uint32_t done = drc_inline_skip_slow(cross, null);
+		gen_mov_regs(FC_OP1,reg_addr);
+		gen_call_function_raw(mem_readb_checked_drc);
+		dyn_check_exception(FC_RETOP);
+		gen_mov_byte_to_reg_low(reg_dst,&core_dynrec.readdata);
+		gen_fill_branch(done);
+		return;
+	}
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_byte_to_reg_low(reg_dst,&core_dynrec.readdata);
 }
 static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
+#ifdef DRC_INLINE_TLB
+	if (drc_inline_ok(reg_addr, reg_dst)) {
+		uint32_t cross, null;
+		drc_inline_lookup(reg_addr, 1, false, &cross, &null);
+		cache_addd( ARMI_LDRB_REG(reg_dst, temp1, reg_addr) );
+		const uint32_t done = drc_inline_skip_slow(cross, null);
+		gen_mov_regs(FC_OP1,reg_addr);
+		gen_call_function_raw(mem_readb_checked_drc);
+		dyn_check_exception(FC_RETOP);
+		gen_mov_byte_to_reg_low_canuseword(reg_dst,&core_dynrec.readdata);
+		gen_fill_branch(done);
+		return;
+	}
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
@@ -845,6 +926,20 @@ static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
 
 // write a byte from reg_val into the memory given by the address
 static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
+#ifdef DRC_INLINE_TLB
+	if (drc_inline_ok(reg_addr, reg_val)) {
+		uint32_t cross, null;
+		drc_inline_lookup(reg_addr, 1, true, &cross, &null);
+		cache_addd( ARMI_STRB_REG(reg_val, temp1, reg_addr) );
+		const uint32_t done = drc_inline_skip_slow(cross, null);
+		gen_mov_regs(FC_OP2,reg_val);
+		gen_mov_regs(FC_OP1,reg_addr);
+		gen_call_function_raw(mem_writeb_checked_drc);
+		dyn_check_exception(FC_RETOP);
+		gen_fill_branch(done);
+		return;
+	}
+#endif
 	gen_mov_regs(FC_OP2,reg_val);
 	gen_mov_regs(FC_OP1,reg_addr);
 	gen_call_function_raw(mem_writeb_checked_drc);
@@ -854,6 +949,21 @@ static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
 // read a 32bit (dword=true) or 16bit (dword=false) value
 // from a given address and store it in reg_dst
 static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
+#ifdef DRC_INLINE_TLB
+	if (drc_inline_ok(reg_addr, reg_dst)) {
+		uint32_t cross, null;
+		drc_inline_lookup(reg_addr, dword ? 4 : 2, false, &cross, &null);
+		cache_addd( dword ? ARMI_LDR_REG(reg_dst, temp1, reg_addr) : ARMI_LDRH_REG(reg_dst, temp1, reg_addr) );
+		const uint32_t done = drc_inline_skip_slow(cross, null);
+		gen_mov_regs(FC_OP1,reg_addr);
+		if (dword) gen_call_function_raw(mem_readd_checked_drc);
+		else gen_call_function_raw(mem_readw_checked_drc);
+		dyn_check_exception(FC_RETOP);
+		gen_mov_word_to_reg(reg_dst,&core_dynrec.readdata,dword);
+		gen_fill_branch(done);
+		return;
+	}
+#endif
 	gen_mov_regs(FC_OP1,reg_addr);
 	if (dword) gen_call_function_raw(mem_readd_checked_drc);
 	else gen_call_function_raw(mem_readw_checked_drc);
@@ -865,6 +975,21 @@ static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
 // from reg_val into the memory given by the address
 static void dyn_write_word(HostReg reg_addr,HostReg reg_val,bool dword) {
 //	if (!dword) gen_extend_word(false,reg_val);
+#ifdef DRC_INLINE_TLB
+	if (drc_inline_ok(reg_addr, reg_val)) {
+		uint32_t cross, null;
+		drc_inline_lookup(reg_addr, dword ? 4 : 2, true, &cross, &null);
+		cache_addd( dword ? ARMI_STR_REG(reg_val, temp1, reg_addr) : ARMI_STRH_REG(reg_val, temp1, reg_addr) );
+		const uint32_t done = drc_inline_skip_slow(cross, null);
+		gen_mov_regs(FC_OP2,reg_val);
+		gen_mov_regs(FC_OP1,reg_addr);
+		if (dword) gen_call_function_raw(mem_writed_checked_drc);
+		else gen_call_function_raw(mem_writew_checked_drc);
+		dyn_check_exception(FC_RETOP);
+		gen_fill_branch(done);
+		return;
+	}
+#endif
 	gen_mov_regs(FC_OP2,reg_val);
 	gen_mov_regs(FC_OP1,reg_addr);
 	if (dword) gen_call_function_raw(mem_writed_checked_drc);
