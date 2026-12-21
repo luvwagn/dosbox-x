@@ -1173,10 +1173,37 @@ static void dyn_sahf(void) {
 }
 
 
+static void dyn_return_indirect(void);
+
+// Leave the block for the instruction 'target_off' bytes after the block's
+// first one, which reg_eip already holds. Blocks belong to physical pages and
+// a direct link between two of them stays for good, so with paging a link is
+// right only while the target is in the page the block itself starts in (the
+// dispatcher has checked that one). Any other page can come to hold different
+// code under the same block when the address space changes, so those leave
+// through the return cache, which checks the page, or through the dispatcher.
+static void dyn_exit_to(Bitu index,uint32_t target_off) {
+	if (paging.enabled) {
+		const PhysPt target=decode.code_start+target_off;
+		bool same=(target>>12)==(decode.code_start>>12);
+		if (same && !decode.big_op) {
+			// 16-bit code: the instruction pointer wraps inside its segment
+			const uint32_t ip=(uint32_t)(decode.code_start-SegPhys(cs))&0xffff;
+			if (((ip+target_off)&0xffff0000u)!=0) same=false;
+		}
+		if (!same) {
+			gen_mov_word_to_reg(FC_RETOP,&reg_eip,true);
+			dyn_return_indirect();
+			return;
+		}
+	}
+	gen_jmp_ptr(&decode.block->link[index].to,offsetof(CacheBlockDynRec,cache.xstart));
+}
+
 static void dyn_exit_link(int32_t eip_change) {
 	gen_add_direct_word(&reg_eip,(decode.code-decode.code_start)+eip_change,decode.big_op);
 	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.xstart));
+	dyn_exit_to(0,(uint32_t)((decode.code-decode.code_start)+eip_change));
 	dyn_closeblock();
 }
 
@@ -1203,12 +1230,12 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 
  	// Branch not taken
 	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
- 	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.xstart));
+ 	dyn_exit_to(0,eip_base);
  	gen_fill_branch(data);
 
  	// Branch taken
 	gen_add_direct_word(&reg_eip,eip_base+eip_add,decode.big_op);
- 	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlockDynRec,cache.xstart));
+ 	dyn_exit_to(1,eip_base+eip_add);
  	dyn_closeblock();
 }
 
@@ -1261,7 +1288,7 @@ static void dyn_loop(LoopTypes type) {
 		break;
 	}
 	gen_add_direct_word(&reg_eip,eip_base+eip_add,true);
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.xstart));
+	dyn_exit_to(0,eip_base+eip_add);
 	if (branch1) {
 		gen_fill_branch(branch1);
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,DRC_REG_ECX,decode.big_addr);
@@ -1271,7 +1298,7 @@ static void dyn_loop(LoopTypes type) {
 	// Branch taken
 	gen_fill_branch(branch2);
 	gen_add_direct_word(&reg_eip,eip_base,decode.big_op);
-	gen_jmp_ptr(&decode.block->link[1].to,offsetof(CacheBlockDynRec,cache.xstart));
+	dyn_exit_to(1,eip_base);
 	dyn_closeblock();
 }
 
@@ -1335,7 +1362,7 @@ static void dyn_call_near_imm(void) {
 	gen_mov_word_from_reg(FC_OP1,decode.big_op?(void*)(&reg_eip):(void*)(&reg_ip),decode.big_op);
 
 	dyn_reduce_cycles();
-	gen_jmp_ptr(&decode.block->link[0].to,offsetof(CacheBlockDynRec,cache.xstart));
+	dyn_exit_to(0,(uint32_t)((decode.code-decode.code_start)+imm));
 	dyn_closeblock();
 }
 

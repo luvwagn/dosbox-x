@@ -246,6 +246,7 @@ struct DrcIndirectEntry {
 #define DRC_INDIRECT_ENTRIES 1024
 static DrcIndirectEntry drc_indirect[DRC_INDIRECT_ENTRIES];
 static bool drc_indirect_used=false;
+static bool drc_paging_seen=false;	// paging.enabled when the dispatcher last looked
 bool drc_indirect_cache=true;	// [cpu] dynrec return cache
 
 static INLINE void drc_indirect_flush(void) {
@@ -333,6 +334,8 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 		// dispatcher, which checks that the next page is still the one it was
 		// translated from
 		if (paging.enabled && block->crossblock) return NULL;
+		// with paging only links inside one page are made (dyn_exit_to)
+		if (paging.enabled && static_cast<PageHandler*>(temp_handler)!=cache.block.running->page.handler) return NULL;
 
 		// found it, link the current block to
 		cache.block.running->LinkTo(ret==BR_Link2,block);
@@ -428,6 +431,12 @@ static Bits CPU_Core_Dynrec_Run_Inner(jmp_buf *fault_jmp) {
     }
 
 	for (;;) {
+		if (GCC_UNLIKELY(paging.enabled!=drc_paging_seen)) {
+			// blocks made without paging are linked across pages: none of
+			// them may be met again once pages can change under them
+			drc_paging_seen=paging.enabled;
+			if (paging.enabled) cache_reset();
+		}
 		dosbox_allow_nonrecursive_page_fault = false;
 		// Determine the linear address of CS:EIP
 		PhysPt ip_point=SegPhys(cs)+reg_eip;
