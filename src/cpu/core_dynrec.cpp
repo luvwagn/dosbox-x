@@ -216,6 +216,21 @@ void DRC_FaultResume(DrcFaultState was) {
 	drc_in_thunk=was.in_thunk;
 }
 
+// The page at lin is not present (or may not be read), found out without
+// raising the fault or leaving a trace of the question.
+static bool drc_page_unmapped(PhysPt lin) {
+	if (!paging.enabled) return false;
+	const auto cr2=paging.cr2;
+	const auto which=cpu.exception.which;
+	const auto error=cpu.exception.error;
+	uint8_t value;
+	const bool missing=mem_readb_checked(lin,&value);
+	paging.cr2=cr2;
+	cpu.exception.which=which;
+	cpu.exception.error=error;
+	return missing;
+}
+
 // Targets of near returns: the blocks that the dispatcher last ran at 1024
 // linear addresses. A RET in generated code looks its target up here and
 // jumps straight to the block, as a linked jump would, instead of going back
@@ -314,6 +329,10 @@ CacheBlockDynRec * LinkBlocks(BlockReturnDynRec ret) {
 		// see if the target is an already translated block
 		block=temp_handler->FindCacheBlock(temp_ip & 4095);
 		if (!block) return NULL;
+		// a block that runs on into the next page is only entered through the
+		// dispatcher, which checks that the next page is still the one it was
+		// translated from
+		if (paging.enabled && block->crossblock) return NULL;
 
 		// found it, link the current block to
 		cache.block.running->LinkTo(ret==BR_Link2,block);
@@ -442,10 +461,22 @@ static Bits CPU_Core_Dynrec_Run_Inner(jmp_buf *fault_jmp) {
 
 		// find correct Dynamic Block to run
 		CacheBlockDynRec * block=chandler->FindCacheBlock(ip_point&4095);
-		if (!block) {
+		// With paging, a block that runs on into the next page holds only as long
+		// as that linear page is the physical page it was translated from: the
+		// page may be gone, or be another one in this address space. If it is
+		// not, the normal core runs the instruction (and takes any page fault).
+		bool cross_stale=false;
+		if (block && block->crossblock && paging.enabled) {
+			const PageHandler * const now=get_tlb_readhandler((ip_point&~(PhysPt)4095)+4096);
+			cross_stale=(now!=static_cast<PageHandler*>(block->crossblock->page.handler));
+		}
+		if (!block || cross_stale) {
 			// no block found, thus translate the instruction stream
 			// unless the instruction is known to be modified
-			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
+			// (an instruction that may reach into a page that is not there is
+			// not translated: the normal core takes the page fault)
+			if (!cross_stale && (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) &&
+				!((ip_point&4095)>4096-16 && drc_page_unmapped((ip_point&~(PhysPt)4095)+4096))) {
 				// translate up to 32 instructions
 #ifdef C_AAR
 				const uint64_t aarprof_tr = aarprof_begin();
@@ -473,7 +504,7 @@ static Bits CPU_Core_Dynrec_Run_Inner(jmp_buf *fault_jmp) {
 			}
 		}
 
-		if (drc_indirect_cache) {
+		if (drc_indirect_cache && !block->crossblock) {
 			DrcIndirectEntry &entry=drc_indirect[ip_point&(DRC_INDIRECT_ENTRIES-1)];
 			entry.ip_point=ip_point;
 			entry.handler=static_cast<PageHandler*>(chandler);

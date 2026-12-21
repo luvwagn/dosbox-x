@@ -34,6 +34,7 @@ static void dyn_dop_ebgb(DualOps op) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=(op!=DOP_CMP) && (op!=DOP_TEST);
 		dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
 		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP2,decode.modrm.reg&3,((decode.modrm.reg>>2)&1));
 		dyn_dop_byte_gencall(op);
@@ -127,6 +128,7 @@ static void dyn_dop_evgv(DualOps op) {
 	dyn_get_modrm();
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
+		drc_read_rmw=(op!=DOP_CMP) && (op!=DOP_TEST);
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 		gen_protect_addr_reg();
 		MOV_REG_WORD_TO_HOST_REG(FC_OP2,decode.modrm.reg,decode.big_op);
@@ -607,6 +609,7 @@ static void dyn_dshift_ev_gv(bool left,bool immediate) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=true;
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 	} else {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
@@ -636,6 +639,7 @@ static void dyn_grp1_eb_ib(void) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=(op!=DOP_CMP) && (op!=DOP_TEST);
 		dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,decode_fetchb());
 		dyn_dop_byte_gencall(op);
@@ -655,6 +659,7 @@ static void dyn_grp1_ev_iv(bool withbyte) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=(op!=DOP_CMP) && (op!=DOP_TEST);
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 
 		if (!withbyte) {
@@ -687,6 +692,7 @@ static void dyn_grp2_eb(grp2_types type) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=true;
 		dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
 	} else {
 		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP1,decode.modrm.rm&3,((decode.modrm.rm>>2)&1));
@@ -723,6 +729,7 @@ static void dyn_grp2_ev(grp2_types type) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		gen_protect_addr_reg();
+		drc_read_rmw=true;
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 	} else {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
@@ -767,6 +774,7 @@ static void dyn_grp3_eb(void) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		if ((decode.modrm.reg==2) || (decode.modrm.reg==3)) gen_protect_addr_reg();
+		drc_read_rmw=(decode.modrm.reg==2) || (decode.modrm.reg==3);
 		dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
 	} else {
 		MOV_REG_BYTE_TO_HOST_REG_LOW_CANUSEWORD(FC_OP1,decode.modrm.rm&3,((decode.modrm.rm>>2)&1));
@@ -811,6 +819,7 @@ static void dyn_grp3_ev(void) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		if ((decode.modrm.reg==2) || (decode.modrm.reg==3)) gen_protect_addr_reg();
+		drc_read_rmw=(decode.modrm.reg==2) || (decode.modrm.reg==3);
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 	} else {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);
@@ -870,6 +879,7 @@ static bool dyn_grp4_eb(void) {
 		if (decode.modrm.mod<3) {
 			dyn_fill_ea(FC_ADDR);
 			gen_protect_addr_reg();
+			drc_read_rmw=true;
 			dyn_read_byte_canuseword(FC_ADDR,FC_OP1);
 			dyn_sop_byte_gencall(decode.modrm.reg==0 ? SOP_INC : SOP_DEC);
 			gen_restore_addr_reg();
@@ -899,6 +909,7 @@ static Bitu dyn_grp4_ev(void) {
 	if (decode.modrm.mod<3) {
 		dyn_fill_ea(FC_ADDR);
 		if ((decode.modrm.reg<2) || (decode.modrm.reg==3) || (decode.modrm.reg==5))  gen_protect_addr_reg();
+		drc_read_rmw=(decode.modrm.reg<2);
 		dyn_read_word(FC_ADDR,FC_OP1,decode.big_op);
 	} else {
 		MOV_REG_WORD_TO_HOST_REG(FC_OP1,decode.modrm.rm,decode.big_op);

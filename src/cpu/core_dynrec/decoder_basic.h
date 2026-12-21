@@ -807,6 +807,40 @@ bool DRC_CALL_CONV mem_readd_checked_drc(PhysPt address) {
 	} else return mem_unalignedreadd_checked(address, ((uint32_t*)(&core_dynrec.readdata)));
 }
 
+// Reads for an instruction that goes on to write the same location (ADD
+// [mem],reg ...). The instruction changes the flags between the read and the
+// write, and one that faults is executed again: a fault at the write would
+// find the flags already changed, which is wrong for ADC, SBB and the
+// rotates through carry. So when the write could fault - paging is on and
+// the page is not mapped for direct writes but in the hands of one of the
+// paging handlers - the value just read is written back first, which raises
+// that fault here, before anything has changed. (Pages of devices and of
+// translated code cannot fault and are not written twice.)
+static INLINE bool drc_write_may_fault(PhysPt address) {
+	return paging.enabled && !get_tlb_write(address) && (get_tlb_writehandler(address)->getFlags() & PFLAG_INIT);
+}
+
+bool DRC_CALL_CONV mem_readb_checked_drc_rmw(PhysPt address) DRC_FC;
+bool DRC_CALL_CONV mem_readb_checked_drc_rmw(PhysPt address) {
+	if (mem_readb_checked_drc(address)) return true;
+	if (drc_write_may_fault(address)) return mem_writeb_checked(address,*(uint8_t*)(&core_dynrec.readdata));
+	return false;
+}
+
+bool DRC_CALL_CONV mem_readw_checked_drc_rmw(PhysPt address) DRC_FC;
+bool DRC_CALL_CONV mem_readw_checked_drc_rmw(PhysPt address) {
+	if (mem_readw_checked_drc(address)) return true;
+	if (drc_write_may_fault(address) || drc_write_may_fault(address+1)) return mem_writew_checked(address,*(uint16_t*)(&core_dynrec.readdata));
+	return false;
+}
+
+bool DRC_CALL_CONV mem_readd_checked_drc_rmw(PhysPt address) DRC_FC;
+bool DRC_CALL_CONV mem_readd_checked_drc_rmw(PhysPt address) {
+	if (mem_readd_checked_drc(address)) return true;
+	if (drc_write_may_fault(address) || drc_write_may_fault(address+3)) return mem_writed_checked(address,*(uint32_t*)(&core_dynrec.readdata));
+	return false;
+}
+
 bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) DRC_FC;
 bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) {
 	if ((address & 0xfff)<0xfff) {
@@ -901,16 +935,23 @@ static uint32_t drc_inline_skip_slow(uint32_t to_slow_cross, uint32_t to_slow_nu
 }
 #endif
 
+// set before a dyn_read_* whose location the same instruction then writes
+// (see mem_readb_checked_drc_rmw); the read takes it
+static bool drc_read_rmw=false;
+
 // read a byte from a given address and store it in reg_dst
 static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
+	const bool rmw=drc_read_rmw;
+	drc_read_rmw=false;
 #ifdef DRC_INLINE_TLB
 	if (drc_inline_ok(reg_addr, reg_dst)) {
 		uint32_t cross, null;
-		drc_inline_lookup(reg_addr, 1, false, &cross, &null);
+		drc_inline_lookup(reg_addr, 1, rmw, &cross, &null);
 		cache_addd( ARMI_LDRB_REG(reg_dst, temp1, reg_addr) );
 		const uint32_t done = drc_inline_skip_slow(cross, null);
 		gen_mov_regs(FC_OP1,reg_addr);
-		gen_call_function_raw(mem_readb_checked_drc);
+		if (rmw) gen_call_function_raw(mem_readb_checked_drc_rmw);
+		else gen_call_function_raw(mem_readb_checked_drc);
 		dyn_check_exception(FC_RETOP);
 		gen_mov_byte_to_reg_low(reg_dst,&core_dynrec.readdata);
 		gen_fill_branch(done);
@@ -918,19 +959,23 @@ static void dyn_read_byte(HostReg reg_addr,HostReg reg_dst) {
 	}
 #endif
 	gen_mov_regs(FC_OP1,reg_addr);
-	gen_call_function_raw(mem_readb_checked_drc);
+	if (rmw) gen_call_function_raw(mem_readb_checked_drc_rmw);
+		else gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_byte_to_reg_low(reg_dst,&core_dynrec.readdata);
 }
 static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
+	const bool rmw=drc_read_rmw;
+	drc_read_rmw=false;
 #ifdef DRC_INLINE_TLB
 	if (drc_inline_ok(reg_addr, reg_dst)) {
 		uint32_t cross, null;
-		drc_inline_lookup(reg_addr, 1, false, &cross, &null);
+		drc_inline_lookup(reg_addr, 1, rmw, &cross, &null);
 		cache_addd( ARMI_LDRB_REG(reg_dst, temp1, reg_addr) );
 		const uint32_t done = drc_inline_skip_slow(cross, null);
 		gen_mov_regs(FC_OP1,reg_addr);
-		gen_call_function_raw(mem_readb_checked_drc);
+		if (rmw) gen_call_function_raw(mem_readb_checked_drc_rmw);
+		else gen_call_function_raw(mem_readb_checked_drc);
 		dyn_check_exception(FC_RETOP);
 		gen_mov_byte_to_reg_low_canuseword(reg_dst,&core_dynrec.readdata);
 		gen_fill_branch(done);
@@ -938,7 +983,8 @@ static void dyn_read_byte_canuseword(HostReg reg_addr,HostReg reg_dst) {
 	}
 #endif
 	gen_mov_regs(FC_OP1,reg_addr);
-	gen_call_function_raw(mem_readb_checked_drc);
+	if (rmw) gen_call_function_raw(mem_readb_checked_drc_rmw);
+		else gen_call_function_raw(mem_readb_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_byte_to_reg_low_canuseword(reg_dst,&core_dynrec.readdata);
 }
@@ -968,15 +1014,17 @@ static void dyn_write_byte(HostReg reg_addr,HostReg reg_val) {
 // read a 32bit (dword=true) or 16bit (dword=false) value
 // from a given address and store it in reg_dst
 static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
+	const bool rmw=drc_read_rmw;
+	drc_read_rmw=false;
 #ifdef DRC_INLINE_TLB
 	if (drc_inline_ok(reg_addr, reg_dst)) {
 		uint32_t cross, null;
-		drc_inline_lookup(reg_addr, dword ? 4 : 2, false, &cross, &null);
+		drc_inline_lookup(reg_addr, dword ? 4 : 2, rmw, &cross, &null);
 		cache_addd( dword ? ARMI_LDR_REG(reg_dst, temp1, reg_addr) : ARMI_LDRH_REG(reg_dst, temp1, reg_addr) );
 		const uint32_t done = drc_inline_skip_slow(cross, null);
 		gen_mov_regs(FC_OP1,reg_addr);
-		if (dword) gen_call_function_raw(mem_readd_checked_drc);
-		else gen_call_function_raw(mem_readw_checked_drc);
+		if (dword) gen_call_function_raw(rmw ? mem_readd_checked_drc_rmw : mem_readd_checked_drc);
+		else gen_call_function_raw(rmw ? mem_readw_checked_drc_rmw : mem_readw_checked_drc);
 		dyn_check_exception(FC_RETOP);
 		gen_mov_word_to_reg(reg_dst,&core_dynrec.readdata,dword);
 		gen_fill_branch(done);
@@ -984,8 +1032,8 @@ static void dyn_read_word(HostReg reg_addr,HostReg reg_dst,bool dword) {
 	}
 #endif
 	gen_mov_regs(FC_OP1,reg_addr);
-	if (dword) gen_call_function_raw(mem_readd_checked_drc);
-	else gen_call_function_raw(mem_readw_checked_drc);
+	if (dword) gen_call_function_raw(rmw ? mem_readd_checked_drc_rmw : mem_readd_checked_drc);
+	else gen_call_function_raw(rmw ? mem_readw_checked_drc_rmw : mem_readw_checked_drc);
 	dyn_check_exception(FC_RETOP);
 	gen_mov_word_to_reg(reg_dst,&core_dynrec.readdata,dword);
 }

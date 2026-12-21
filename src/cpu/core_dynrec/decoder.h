@@ -194,6 +194,9 @@ static bool drc_call_is_pure(void *func) {
 		(void*)(uintptr_t)dynrec_xor_word_simple,
 		(void*)(uintptr_t)dynrec_load_cf_keep,
 		(void*)(uintptr_t)mem_readb_checked_drc,
+		(void*)(uintptr_t)mem_readb_checked_drc_rmw,
+		(void*)(uintptr_t)mem_readw_checked_drc_rmw,
+		(void*)(uintptr_t)mem_readd_checked_drc_rmw,
 		(void*)(uintptr_t)mem_readw_checked_drc,
 		(void*)(uintptr_t)mem_readd_checked_drc,
 		(void*)(uintptr_t)mem_writeb_checked_drc,
@@ -295,6 +298,11 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.seg_prefix=0;
 		decode.seg_prefix_used=false;
 		decode.rep=REP_NONE;
+		// An instruction that may reach into the next page, which is not there:
+		// the block ends before it. On its own it is left to the normal core
+		// (CPU_Core_Dynrec_Run), where the page fault is an ordinary one.
+		if (decode.cycles && decode.page.index>4096-16 && decode.page.index<4096 &&
+			drc_page_unmapped((decode.code&~(PhysPt)4095)+4096)) break;
 		drc_prev_op_start=decode.cycles ? decode.op_start : (PhysPt)~0u;
 		decode.cycles++;
 		decode.op_start=decode.code;
