@@ -206,25 +206,59 @@ std::string GetDOSBoxXPath(bool withexe);
 /* A build may keep a blob's bytes in a file of the same name in the "builtin"
  * directory beside the executable, and leave data NULL (DOSBox-X for AAR does,
  * to keep its image small). The file is read when the blob is registered, so
- * drive Z: is the same either way; a missing file leaves it off Z:. */
+ * drive Z: is the same either way; a missing file leaves it off Z:.
+ *
+ * Each file is read once, in large pieces, and kept: drive Z: is set up more
+ * than once while DOSBox-X starts, and on an Amiga every file call is a trip
+ * to the 68k side (about 4 ms), so the C library's 1 KB buffered reads made
+ * reading these files take most of the start-up time. */
+#include <fcntl.h>
+#include <map>
+#include <sys/stat.h>
+#if defined(_MSC_VER)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 static uint8_t *VFILE_ReadBuiltinFile(const char *name, uint32_t *size) {
+	static std::map<std::string, std::pair<uint8_t*, uint32_t> > loaded;
+	std::map<std::string, std::pair<uint8_t*, uint32_t> >::const_iterator it = loaded.find(name);
+	if (it != loaded.end()) {
+		*size = it->second.second;
+		return it->second.first;
+	}
 	std::string path = GetDOSBoxXPath(false) + "builtin" + CROSS_FILESPLIT + name;
-	FILE *f = fopen(path.c_str(), "rb");
+	int fd = open(path.c_str(), O_RDONLY | O_BINARY);
 	uint8_t *data = NULL;
-	long n;
-	if (f == NULL) {
+	struct stat st;
+	if (fd < 0) {
 		LOG_MSG("Built-in file %s not found", path.c_str());
 		return NULL;
 	}
-	if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) > 0 && fseek(f, 0, SEEK_SET) == 0) {
-		data = (uint8_t*)malloc((size_t)n);
-		if (data != NULL && fread(data, 1, (size_t)n, f) != (size_t)n) {
-			free(data);
-			data = NULL;
+	if (fstat(fd, &st) == 0 && st.st_size > 0) {
+		const size_t n = (size_t)st.st_size;
+		size_t done = 0;
+		data = (uint8_t*)malloc(n);
+		while (data != NULL && done < n) {
+			const size_t want = n - done < (size_t)(1u << 20) ? n - done : (size_t)(1u << 20);
+			const long got = (long)read(fd, data + done, (unsigned int)want);
+			if (got <= 0) {
+				free(data);
+				data = NULL;
+				break;
+			}
+			done += (size_t)got;
 		}
-		if (data != NULL) *size = (uint32_t)n;
+		if (data != NULL) {
+			*size = (uint32_t)n;
+			loaded[name] = std::make_pair(data, (uint32_t)n);
+		}
 	}
-	fclose(f);
+	close(fd);
 	return data;
 }
 
