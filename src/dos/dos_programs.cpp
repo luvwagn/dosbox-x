@@ -29,6 +29,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
@@ -84,7 +85,7 @@
 typedef char host_cnv_char_t;
 host_cnv_char_t *CodePageGuestToHost(const char *s);
 #endif
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(DOSBOX_AAR_IMAGE)
 #include "../libs/tinyfiledialogs/tinyfiledialogs.h"
 #elif !defined(HX_DOS)
 #include "../libs/tinyfiledialogs/tinyfiledialogs.c"
