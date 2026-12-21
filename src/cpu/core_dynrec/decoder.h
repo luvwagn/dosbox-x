@@ -202,7 +202,27 @@ static bool drc_call_is_pure(void *func) {
 		(void*)(uintptr_t)mem_writeb_checked_drc,
 		(void*)(uintptr_t)mem_writew_checked_drc,
 		(void*)(uintptr_t)mem_writed_checked_drc,
-		(void*)(uintptr_t)DynRunException
+		(void*)(uintptr_t)DynRunException,
+		// the FPU's checks and its operations on its own registers
+		(void*)(uintptr_t)FPU_CoprocessorException,
+		(void*)(uintptr_t)FPU_NumericException,
+		(void*)(uintptr_t)FPU_NumericExceptionWithContext,
+		(void*)(uintptr_t)FPU_FABS,
+		(void*)(uintptr_t)FPU_FADD,
+		(void*)(uintptr_t)FPU_FCHS,
+		(void*)(uintptr_t)FPU_FCOM,
+		(void*)(uintptr_t)FPU_FDIV,
+		(void*)(uintptr_t)FPU_FDIVR,
+		(void*)(uintptr_t)FPU_FLD,
+		(void*)(uintptr_t)FPU_FLD1,
+		(void*)(uintptr_t)FPU_FLDZ,
+		(void*)(uintptr_t)FPU_FMUL,
+		(void*)(uintptr_t)FPU_FPOP,
+		(void*)(uintptr_t)FPU_FST,
+		(void*)(uintptr_t)FPU_FSUB,
+		(void*)(uintptr_t)FPU_FSUBR,
+		(void*)(uintptr_t)FPU_FUCOM,
+		(void*)(uintptr_t)FPU_FXCH
 	};
 	for (size_t i=0;i<sizeof(pure)/sizeof(pure[0]);i++)
 		if (pure[i]==func) return true;
@@ -217,9 +237,10 @@ static bool DynFpuInterruptPending()
 
 static void dyn_fpu_check_irqrequest()
 {
-	gen_call_function_raw(DynFpuInterruptPending);
+	// what DynFpuInterruptPending() asks, without the call
+	gen_mov_word_to_reg(FC_RETOP,&PIC_IRQCheck,true);
 	save_info_dynrec[used_save_info_dynrec].branch_pos =
-	        gen_create_branch_long_nonzero(FC_RETOP, false);
+	        gen_create_branch_long_nonzero(FC_RETOP, true);
 	if (!decode.cycles) decode.cycles++;
 	save_info_dynrec[used_save_info_dynrec].cycles = decode.cycles;
 	save_info_dynrec[used_save_info_dynrec].eip_change =
@@ -232,9 +253,21 @@ static void dyn_fpu_check_irqrequest()
 
 static void dyn_fpu_post_instruction(uint16_t opcode)
 {
+#if defined(DRC_INLINE_LAZY_FLAGS)
+	// the function has work to do only when an exception is raised and not
+	// masked (FPU_UnmaskedExceptionPending): ask that here
+	gen_mov_word_to_reg(FC_RETOP,&fpu.sw.reg,false);
+	gen_mov_word_to_reg(FC_OP2,&fpu.cw.reg,false);
+	cache_addd( BIC_REG_LSL_IMM(FC_RETOP, FC_RETOP, FC_OP2, 0) );      // bic FC_RETOP, FC_RETOP, FC_OP2
+	gen_and_imm(FC_RETOP,(uint32_t)FPUStatusWord::exceptionMask);
+	const DRC_PTR_SIZE_IM none=gen_create_branch_on_zero(FC_RETOP,true);
+#endif
 	gen_call_function_II(FPU_NumericExceptionWithContext,
 	                     decode.op_start - decode.code_start, opcode);
 	dyn_check_exception(FC_RETOP);
+#if defined(DRC_INLINE_LAZY_FLAGS)
+	gen_fill_branch(none);
+#endif
 	dyn_fpu_check_irqrequest();
 }
 
@@ -247,8 +280,13 @@ static void dyn_fpu_post_wait()
 
 static void dyn_fpu_pre_instruction()
 {
+	// the function has work to do only with one of these bits set
+	gen_mov_word_to_reg(FC_RETOP,&cpu.cr0,true);
+	gen_and_imm(FC_RETOP,CR0_FPUEMULATION|CR0_TASKSWITCH);
+	const DRC_PTR_SIZE_IM none=gen_create_branch_on_zero(FC_RETOP,true);
 	gen_call_function_raw(FPU_CoprocessorException);
 	dyn_check_exception(FC_RETOP);
+	gen_fill_branch(none);
 }
 
 #include "lock.h"
