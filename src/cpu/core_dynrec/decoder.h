@@ -717,5 +717,9 @@ finish_block:
 
 	cache_remap_rx();
 
+#ifdef C_AAR
+	AARPROF_ADD(AARPROF_C_X86_TRANSLATED, decode.cycles);
+	AARPROF_ADD(AARPROF_C_HOST_BYTES, decode.block->cache.size);
+#endif
 	return decode.block;
 }
