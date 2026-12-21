@@ -2232,6 +2232,14 @@ void DOSBOX_SetupConfigSections(void) {
     Pint->Set_help("How many frames DOSBox-X skips before drawing one.");
     Pint->SetBasic(true);
 
+#ifdef C_AAR
+    Pbool = secprop->Add_bool("indexed output",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("AAR: show 256-colour VGA modes as an 8-bit screen whose palette the graphics card looks up,\n"
+                    "instead of converting every pixel to 32-bit colour. Turn off for demos that change the\n"
+                    "picture with horizontal retrace effects.");
+    Pbool->SetBasic(true);
+#endif
+
     Pstring = secprop->Add_string("aspect", Property::Changeable::Always, "false");
     Pstring->Set_values(aspectmodes);
     Pstring->Set_help(

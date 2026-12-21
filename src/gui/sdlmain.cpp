@@ -3462,6 +3462,12 @@ void GFX_SetPalette(Bitu start,Bitu count,GFX_PalEntry * entries) {
     (void)start;
     (void)count;
     (void)entries;
+#if defined(C_SDL2) && defined(C_AAR)
+    /* An 8-bit window surface (AAR indexed output): its palette is the
+     * display's. GFX_PalEntry and SDL_Color are both r, g, b, then a byte. */
+    if (sdl.surface != NULL && sdl.surface->format->palette != NULL)
+        SDL_SetPaletteColors(sdl.surface->format->palette, (const SDL_Color *)entries, (int)start, (int)count);
+#endif
 #if !defined(C_SDL2)
     /* I should probably not change the GFX_PalEntry :) */
     if (sdl.surface->flags & SDL_HWPALETTE) {

@@ -1048,6 +1048,43 @@ static uint8_t * VGA_Draw_Linear_Line(Bitu vidstart, Bitu /*line*/) {
     return ret;
 }
 
+#ifdef C_AAR
+/* AAR: 256-colour VGA modes as palette indices (bpp 8). The render path then
+ * stays 8-bit and the AAR display looks the colours up in its CLUT, instead
+ * of every pixel going through vga.dac.xlat32 here and 32-bit scaling later.
+ * The palette reaches the display through RENDER_SetPal -> GFX_SetPalette;
+ * the PEL mask is already folded into the DAC entries (VGA_DAC_UpdateColor). */
+static bool VGA_AAR_IndexedOutput(void) {
+	Section_prop *section = static_cast<Section_prop *>(control->GetSection("render"));
+	return section != NULL && section->Get_bool("indexed output");
+}
+
+/* Chained 256-colour mode on a non-Tseng card, as palette indices: the
+ * same pixels as VGA_Draw_Xlat32_VGA_CRTC_bmode_Line, without the lookup
+ * (and without the horizontal retrace effect, which needs 32-bit lines). */
+static uint8_t * VGA_Draw_Indexed_VGA_CRTC_bmode_Line(Bitu vidstart, Bitu line) {
+	if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u;
+	const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
+	const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
+	const Bitu skip = 4u << vga.config.addr_shift;
+	const unsigned int poff = (unsigned int)(vidstart & 3u);
+	const Bitu count = (vga.draw.line_length >> 2) + ((poff + 3u) >> 2);
+	uint8_t *dst = TempLine;
+
+	vidstart &= ~3ul;
+	for (Bitu i = 0; i < count; i++) {
+		const uint8_t *src = &vram[vidstart & vidmask];
+		dst[0] = src[0];
+		dst[1] = src[1];
+		dst[2] = src[2];
+		dst[3] = src[3];
+		dst += 4;
+		vidstart += skip;
+	}
+	return TempLine + poff;
+}
+#endif
+
 static void VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
     if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
@@ -7984,6 +8021,15 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 					VGA_DrawLine = VGA_Draw_Xlat32_VGA_CRTC_bmode_Line;
 					VGA_DrawRawLine = VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line;
 				}
+#ifdef C_AAR
+				if (VGA_AAR_IndexedOutput() && !vga_enable_hretrace_effects) {
+					bpp = 8;
+					if (VGA_DrawLine == VGA_Draw_Xlat32_Linear_Line)
+						VGA_DrawLine = VGA_Draw_Linear_Line;
+					else
+						VGA_DrawLine = VGA_Draw_Indexed_VGA_CRTC_bmode_Line;
+				}
+#endif
 				break;
 			case M_LIN8:
 				bpp = 32;
