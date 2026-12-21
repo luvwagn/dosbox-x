@@ -734,13 +734,21 @@ static void dyn_check_trapflag(void) {
 
 
 
+#ifdef C_AAR
+#define AARPROF_COUNT_DRC(c) AARPROF_COUNT(c)
+#else
+#define AARPROF_COUNT_DRC(c) do { } while (0)
+#endif
+
 bool DRC_CALL_CONV mem_readb_checked_drc(PhysPt address) DRC_FC;
 bool DRC_CALL_CONV mem_readb_checked_drc(PhysPt address) {
 	HostPt tlb_addr=get_tlb_read(address);
 	if (tlb_addr) {
+		AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 		*((uint8_t*)(&core_dynrec.readdata))=host_readb(tlb_addr+address);
 		return false;
 	} else {
+		AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
 		return get_tlb_readhandler(address)->readb_checked(address, (uint8_t*)(&core_dynrec.readdata));
 	}
 }
@@ -749,9 +757,13 @@ bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint8_t val) DRC_FC;
 bool DRC_CALL_CONV mem_writeb_checked_drc(PhysPt address,uint8_t val) {
 	HostPt tlb_addr=get_tlb_write(address);
 	if (tlb_addr) {
+		AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 		host_writeb(tlb_addr+address,val);
 		return false;
-	} else return get_tlb_writehandler(address)->writeb_checked(address,val);
+	} else {
+		AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
+		return get_tlb_writehandler(address)->writeb_checked(address,val);
+	}
 }
 
 bool DRC_CALL_CONV mem_readw_checked_drc(PhysPt address) DRC_FC;
@@ -759,9 +771,13 @@ bool DRC_CALL_CONV mem_readw_checked_drc(PhysPt address) {
 	if ((address & 0xfff)<0xfff) {
 		HostPt tlb_addr=get_tlb_read(address);
 		if (tlb_addr) {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 			*((uint16_t*)(&core_dynrec.readdata))=host_readw(tlb_addr+address);
 			return false;
-		} else return get_tlb_readhandler(address)->readw_checked(address, (uint16_t*)(&core_dynrec.readdata));
+		} else {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
+			return get_tlb_readhandler(address)->readw_checked(address, (uint16_t*)(&core_dynrec.readdata));
+		}
 	} else return mem_unalignedreadw_checked(address, ((uint16_t*)(&core_dynrec.readdata)));
 }
 
@@ -770,9 +786,13 @@ bool DRC_CALL_CONV mem_readd_checked_drc(PhysPt address) {
 	if ((address & 0xfff)<0xffd) {
 		HostPt tlb_addr=get_tlb_read(address);
 		if (tlb_addr) {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 			*((uint32_t*)(&core_dynrec.readdata))=host_readd(tlb_addr+address);
 			return false;
-		} else return get_tlb_readhandler(address)->readd_checked(address, (uint32_t*)(&core_dynrec.readdata));
+		} else {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
+			return get_tlb_readhandler(address)->readd_checked(address, (uint32_t*)(&core_dynrec.readdata));
+		}
 	} else return mem_unalignedreadd_checked(address, ((uint32_t*)(&core_dynrec.readdata)));
 }
 
@@ -781,9 +801,13 @@ bool DRC_CALL_CONV mem_writew_checked_drc(PhysPt address,uint16_t val) {
 	if ((address & 0xfff)<0xfff) {
 		HostPt tlb_addr=get_tlb_write(address);
 		if (tlb_addr) {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 			host_writew(tlb_addr+address,val);
 			return false;
-		} else return get_tlb_writehandler(address)->writew_checked(address,val);
+		} else {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
+			return get_tlb_writehandler(address)->writew_checked(address,val);
+		}
 	} else return mem_unalignedwritew_checked(address,val);
 }
 
@@ -792,9 +816,13 @@ bool DRC_CALL_CONV mem_writed_checked_drc(PhysPt address,uint32_t val) {
 	if ((address & 0xfff)<0xffd) {
 		HostPt tlb_addr=get_tlb_write(address);
 		if (tlb_addr) {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_FAST);
 			host_writed(tlb_addr+address,val);
 			return false;
-		} else return get_tlb_writehandler(address)->writed_checked(address,val);
+		} else {
+			AARPROF_COUNT_DRC(AARPROF_C_MEM_SLOW);
+			return get_tlb_writehandler(address)->writed_checked(address,val);
+		}
 	} else return mem_unalignedwrited_checked(address,val);
 }
 

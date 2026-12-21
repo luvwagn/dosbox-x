@@ -116,6 +116,9 @@ public:
 
 	// clear out blocks that contain code which has been modified
 	bool InvalidateRange(Bitu start,Bitu end) {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_INVALIDATE);
+#endif
 		Bits index=1+(Bits)(end>>(Bitu)DYN_HASH_SHIFT);
 		bool is_current_block=false;	// if the current block is modified, it has to be exited as soon as possible
 
@@ -144,6 +147,9 @@ public:
 
 	// the following functions will clean all cache blocks that are invalid now due to the write
 	void writeb(PhysPt addr,uint8_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readb(hostmem+addr)==val) return;
 		host_writeb(hostmem+addr,val);
@@ -165,6 +171,9 @@ public:
 		InvalidateRange(addr,addr);
 	}
 	void writew(PhysPt addr,uint16_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readw(hostmem+addr)==val) return;
 		host_writew(hostmem+addr,val);
@@ -191,6 +200,9 @@ public:
 		InvalidateRange(addr,addr+(Bitu)1);
 	}
 	void writed(PhysPt addr,uint32_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readd(hostmem+addr)==val) return;
 		host_writed(hostmem+addr,val);
@@ -217,6 +229,9 @@ public:
 		InvalidateRange(addr,addr+(Bitu)3);
 	}
 	bool writeb_checked(PhysPt addr,uint8_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readb(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to
@@ -246,6 +261,9 @@ public:
 		return false;
 	}
 	bool writew_checked(PhysPt addr,uint16_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readw(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to
@@ -279,6 +297,9 @@ public:
 		return false;
 	}
 	bool writed_checked(PhysPt addr,uint32_t val) override {
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_CODEPAGE_WR);
+#endif
 		addr&=4095;
 		if (host_readd(hostmem+addr)==val) return false;
 		// see if there's code where we are writing to

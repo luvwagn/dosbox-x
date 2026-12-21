@@ -41,6 +41,9 @@
 #include "cpu.h"
 #include "debug.h"
 #include "paging.h"
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+#endif
 #include "inout.h"
 #include "lazyflags.h"
 #include "pic.h"
@@ -264,7 +267,17 @@ Bits CPU_Core_Dynrec_Run(void) {
             paging_warning = false;
         }
 
-        return CPU_Core_Normal_Run();
+        {
+#ifdef C_AAR
+            AARPROF_COUNT(AARPROF_C_NORMAL_PAGING);
+            const uint64_t aarprof_nc = aarprof_begin();
+            const Bits aarprof_ret = CPU_Core_Normal_Run();
+            aarprof_end(AARPROF_NORMALCORE, aarprof_nc);
+            return aarprof_ret;
+#else
+            return CPU_Core_Normal_Run();
+#endif
+        }
     }
 
 	for (;;) {
@@ -286,7 +299,17 @@ Bits CPU_Core_Dynrec_Run(void) {
 		// page doesn't contain code or is special
 		if (GCC_UNLIKELY(!chandler)) {
 			dosbox_allow_nonrecursive_page_fault = true;
-			return CPU_Core_Normal_Run();
+			{
+#ifdef C_AAR
+            AARPROF_COUNT(AARPROF_C_NORMAL_NOCODE);
+            const uint64_t aarprof_nc = aarprof_begin();
+            const Bits aarprof_ret = CPU_Core_Normal_Run();
+            aarprof_end(AARPROF_NORMALCORE, aarprof_nc);
+            return aarprof_ret;
+#else
+            return CPU_Core_Normal_Run();
+#endif
+        }
 		}
 
 		// find correct Dynamic Block to run
@@ -296,13 +319,22 @@ Bits CPU_Core_Dynrec_Run(void) {
 			// unless the instruction is known to be modified
 			if (!chandler->invalidation_map || (chandler->invalidation_map[ip_point&4095]<4)) {
 				// translate up to 32 instructions
+#ifdef C_AAR
+				const uint64_t aarprof_tr = aarprof_begin();
 				block=CreateCacheBlock(chandler,ip_point,32);
+				aarprof_end(AARPROF_TRANSLATE, aarprof_tr);
+#else
+				block=CreateCacheBlock(chandler,ip_point,32);
+#endif
 			} else {
 				dosbox_allow_nonrecursive_page_fault = true;
 				// let the normal core handle this instruction to avoid zero-sized blocks
 				cpu_cycles_count_t old_cycles=CPU_Cycles;
 				CPU_Cycles=1;
 				CPU_CycleLeft+=old_cycles;
+#ifdef C_AAR
+				AARPROF_COUNT(AARPROF_C_NORMAL_SMC);
+#endif
 				Bits nc_retcode=CPU_Core_Normal_Run();
 				if (!nc_retcode) {
 					CPU_Cycles=old_cycles-1;
@@ -314,6 +346,9 @@ Bits CPU_Core_Dynrec_Run(void) {
 		}
 
 run_block:
+#ifdef C_AAR
+		AARPROF_COUNT(AARPROF_C_BLOCKS_RUN);
+#endif
 		cache.block.running=nullptr;
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
@@ -385,6 +420,9 @@ run_block:
 			CPU_CycleLeft+=CPU_Cycles;
 			CPU_Cycles=1;
 			dosbox_allow_nonrecursive_page_fault = true;
+#ifdef C_AAR
+			AARPROF_COUNT(AARPROF_C_NORMAL_OPCODE);
+#endif
 			return CPU_Core_Normal_Run();
 
 		case BR_Link1:
