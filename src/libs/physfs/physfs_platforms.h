@@ -72,6 +72,11 @@
 #elif defined(unix) || defined(__unix__)
 #  define PHYSFS_PLATFORM_UNIX 1
 #  define PHYSFS_PLATFORM_POSIX 1
+#elif defined(DOSBOX_AAR_IMAGE)
+/* An AAR image for the Amiga (DOSBox-X for AAR supplies
+   physfs_platform_aar.c) */
+#  define PHYSFS_PLATFORM_AAR 1
+#  define PHYSFS_NO_CDROM_SUPPORT 1
 #else
 #  error Unknown platform.
 #endif

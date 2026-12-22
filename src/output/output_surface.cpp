@@ -11,6 +11,9 @@
 
 #include <output/output_tools.h>
 #include <output/output_tools_xbrz.h>
+#ifdef C_AAR
+#include "SDL_aar.h" /* dosbox-x-aar: AARSDL_SetWindowFramebufferFormat */
+#endif
 
 using namespace std;
 
@@ -190,6 +193,11 @@ Bitu OUTPUT_SURFACE_SetSize()
                 E_Exit("Could not set windowed video mode %ix%i: %s", (int)sdl.draw.width, (int)sdl.draw.height, SDL_GetError());
         }
     }
+#ifdef C_AAR
+    /* 8-bit render output gets an 8-bit window surface (an AAR CLUT8 display),
+     * anything else the default 32-bit one. */
+    AARSDL_SetWindowFramebufferFormat(sdl.window, (sdl.draw.flags & GFX_CAN_8) ? SDL_PIXELFORMAT_INDEX8 : 0);
+#endif
     sdl.surface = SDL_GetWindowSurface(sdl.window);
     if (sdl.surface == NULL)
         E_Exit("Could not retrieve window surface: %s", SDL_GetError());

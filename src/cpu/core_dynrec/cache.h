@@ -742,6 +742,9 @@ static void cache_reset(void) {
 		if (cache.pos>&cache_code_link_blocks[64]) E_Exit("dynrec: link stub larger than 32 bytes");
 		dyn_dispatch_init();
 		perf_jit_code_load(cache_rwtox(cache_code_link_blocks),cache_code_link_blocks,PAGESIZE_TEMP,"dynrec runcode+link stubs");
+#if defined(C_AAR)
+		aarpc_code_sync(cache_rwtox(cache_code_link_blocks),PAGESIZE_TEMP); /* AAR: the run code and the link stubs reach the execute view */
+#endif
 
 		cache_remap_rx();
 	}
@@ -790,6 +793,9 @@ static void cache_init(bool enable) {
 		dyn_run_code();
 		dyn_dispatch_init();
 		perf_jit_code_load(cache_rwtox(cache_code_link_blocks),cache_code_link_blocks,PAGESIZE_TEMP,"dynrec runcode+link stubs");
+#if defined(C_AAR)
+		aarpc_code_sync(cache_rwtox(cache_code_link_blocks),PAGESIZE_TEMP); /* AAR: the run code and the link stubs reach the execute view */
+#endif
 	}
 }
 

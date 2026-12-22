@@ -746,6 +746,9 @@ enum dyncore_alloc_t {
     DYNCOREALLOC_SHM_MMAP,          /* allocated as a file in shared memory (i.e. /dev/shm) using shmget */
     DYNCOREALLOC_MEMFD,             /* allocated with a Linux memfd handle */
     DYNCOREALLOC_VIRTUALALLOC,      /* allocated with VirtualAlloc() (in Windows) */
+#if defined(C_AAR)
+    DYNCOREALLOC_AAR,               /* AAR code region (aar_code_alloc), always dual rw/rx */
+#endif
 
     DYNCOREALLOC_MAX
 };

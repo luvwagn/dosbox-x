@@ -88,7 +88,11 @@ typedef uint8_t HostReg;
 
 
 static void cache_block_closing(uint8_t* block_start,Bitu block_size) {
-#ifdef _MSC_VER
+#if defined(C_AAR)
+	/* AAR: the code is written through one view and run through another; this
+	 * brings the execute view up to date (and flushes the instruction cache) */
+	aarpc_code_sync(cache_rwtox(block_start),block_size);
+#elif defined(_MSC_VER)
     //flush cache - Win32 API for MSVC
     FlushInstructionCache(GetCurrentProcess(), block_start, block_size);
 #else

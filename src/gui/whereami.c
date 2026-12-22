@@ -878,6 +878,37 @@ int WAI_PREFIX(getModulePath)(char* out, int capacity, int* dirname_length) {
     return len;
 }
 
+#elif defined(DOSBOX_AAR_IMAGE)
+
+/* An AAR image has no file name of its own to look up: AmigaDOS loaded it,
+ * and its file calls resolve relative paths under the directory the
+ * client chose. Report a bare name, so the directory is that root. */
+#include <string.h>
+
+#define WAI_AAR_NAME "dosbox-x"
+
+static int wai_aar_path(char* out, int capacity, int* dirname_length)
+{
+  int length = (int)strlen(WAI_AAR_NAME);
+  if (out && length <= capacity)
+    memcpy(out, WAI_AAR_NAME, (size_t)length);
+  if (dirname_length)
+    *dirname_length = 0;
+  return length;
+}
+
+WAI_FUNCSPEC
+int WAI_PREFIX(getExecutablePath)(char* out, int capacity, int* dirname_length)
+{
+  return wai_aar_path(out, capacity, dirname_length);
+}
+
+WAI_FUNCSPEC
+int WAI_PREFIX(getModulePath)(char* out, int capacity, int* dirname_length)
+{
+  return wai_aar_path(out, capacity, dirname_length);
+}
+
 #else
 
 #error unsupported platform

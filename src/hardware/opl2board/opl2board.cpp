@@ -18,7 +18,7 @@ void OPL2AudioBoard::connect(const char* port) {
 	if (SERIAL_open(port, &comport)) {
 		SERIAL_setCommParameters(comport, 115200, 'n', SERIAL_1STOP, 8);
 
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 		resetBuffer();
 		stopThread = false;
 		thread = std::thread(&OPL2AudioBoard::writeBuffer, this);
@@ -33,7 +33,7 @@ void OPL2AudioBoard::disconnect() {
 	#if OPL2_AUDIO_BOARD_DEBUG
 		printf("OPL2 Audio Board: Disconnect");
 	#endif
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 	// Stop buffer thread after resetting the board.
 	if(thread.joinable()) {
 		reset();
@@ -70,7 +70,7 @@ void OPL2AudioBoard::resetBuffer()
 }
 void OPL2AudioBoard::writeBuffer()
 {
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 
 	#if !defined(MACOS)
 		/* Note:(josephillips85) This is a workaround to fix the thread stop issue presented on MacOS
@@ -104,7 +104,7 @@ void OPL2AudioBoard::write(uint8_t reg, uint8_t val) {
     SERIAL_sendchar(comport, reg);
     SERIAL_sendchar(comport, val);       
 
-#elif !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#elif !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 	sendBuffer.push(reg);
 	sendBuffer.push(val);
 #else

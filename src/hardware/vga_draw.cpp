@@ -195,6 +195,17 @@ void VGA_Win31PublishCommit(void)
     }
     win31_pending.cancel();
 }
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+static inline void AARPROF_RenderLine(const void *line) {
+    const uint64_t t = aarprof_begin();
+    RENDER_DrawLine(line);
+    aarprof_end(AARPROF_RENDER, t);
+}
+#define RENDER_DRAWLINE_PROF AARPROF_RenderLine
+#else
+#define RENDER_DRAWLINE_PROF RENDER_DrawLine
+#endif
 
 static constexpr unsigned int MCH_RAW_SNAPSHOT = 0xFFFF;
 
@@ -1189,6 +1200,47 @@ static uint8_t * VGA_Draw_Linear_Line(Bitu vidstart, Bitu /*line*/) {
     return ret;
 }
 
+#ifdef C_AAR
+/* AAR: 256-colour VGA modes as palette indices (bpp 8). The render path then
+ * stays 8-bit and the AAR display looks the colours up in its CLUT, instead
+ * of every pixel going through vga.dac.xlat32 here and 32-bit scaling later.
+ * The palette reaches the display through RENDER_SetPal -> GFX_SetPalette;
+ * the PEL mask is already folded into the DAC entries (VGA_DAC_UpdateColor). */
+static bool VGA_AAR_IndexedOutput(void) {
+	Section_prop *section = static_cast<Section_prop *>(control->GetSection("render"));
+	return section != NULL && section->Get_bool("indexed output");
+}
+
+/* Chained 256-colour mode on a non-Tseng card, as palette indices: the
+ * same pixels as VGA_Draw_Xlat32_VGA_CRTC_bmode_Line, without the lookup
+ * (and without the horizontal retrace effect, which needs 32-bit lines). */
+static uint8_t * VGA_Draw_Indexed_VGA_CRTC_bmode_Line(Bitu vidstart, Bitu line) {
+	if (vga.crtc.maximum_scan_line & 0x80) line >>= 1u;
+	const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
+	const Bitu vidmask = vga.tandy.line_mask ? ((vga.tandy.addr_mask << 2) | 3) : vga.draw.linear_mask;
+	const Bitu skip = 4u << vga.config.addr_shift;
+	const unsigned int poff = (unsigned int)(vidstart & 3u);
+	const Bitu count = (vga.draw.line_length >> 2) + ((poff + 3u) >> 2);
+	uint8_t *dst = TempLine;
+
+	vidstart &= ~3ul;
+	/* the usual case: the bytes are next to each other and the line does not
+	 * wrap around: the display memory itself is the line */
+	if (skip == 4u && (vidstart & vidmask) + count * 4u <= vidmask + 1u)
+		return (uint8_t*)&vram[vidstart & vidmask] + poff;
+	for (Bitu i = 0; i < count; i++) {
+		const uint8_t *src = &vram[vidstart & vidmask];
+		dst[0] = src[0];
+		dst[1] = src[1];
+		dst[2] = src[2];
+		dst[3] = src[3];
+		dst += 4;
+		vidstart += skip;
+	}
+	return TempLine + poff;
+}
+#endif
+
 static void VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
     if ((vga.crtc.maximum_scan_line & 0x80) || ET4K_6845DoubleScan()) line >>= 1u; /* CGA modes (and 200-line EGA) have the VGA doublescan bit set. We need to compensate to properly map lines. Tseng ET4000 6845 mode: the AT&T double scan. */
     const uint8_t *vram = vga.draw.linear_base + (((line & vga.tandy.line_mask) << (2+vga.tandy.line_shift)) & vga.draw.linear_mask);
@@ -1587,6 +1639,15 @@ static uint8_t * VGA_Draw_VGA_Planar_Xlat32_Line(Bitu vidstart, Bitu line) {
 static void VGA_RawDraw_VGA_Planar_Xlat32_Line(uint8_t *dst,Bitu vidstart, Bitu line) {
 	EGA_Planar_Common_Line<MCH_RAW_SNAPSHOT,uint8_t>(dst,vidstart,line);
 }
+
+#ifdef C_AAR
+/* AAR indexed output: 16-colour planar modes as palette indices (see above). */
+static uint8_t * VGA_Draw_VGA_Planar_Indexed_Line(Bitu vidstart, Bitu line) {
+	/* the snapshot form draws the same pixels but returns NULL */
+	EGA_Planar_Common_Line<MCH_RAW_SNAPSHOT,uint8_t>(TempLine,vidstart,line);
+	return TempLine + vga.draw.panning;
+}
+#endif
 
 template <const unsigned int card,typename templine_type_t> static inline void EGA_Planar2BPP_Common_Block(templine_type_t * const draw,const VGA_Latch pixels) {
     uint16_t val,val2;
@@ -3450,6 +3511,17 @@ static void VGA_TEXT_Xlat32_RawDraw_Line(uint8_t *dst,Bitu vidstart, Bitu line) 
     EGAVGA_TEXT_Combined_Draw_Line<MCH_RAW_SNAPSHOT,uint8_t>(dst,vidstart,line);
 }
 
+#ifdef C_AAR
+/* AAR indexed output: text as palette indices. In text and 16-colour modes
+ * DAC/palette entry i holds the colour of attribute (i & 15) through the
+ * attribute controller (VGA_DAC_UpdateColor), which is what xlat32 holds. */
+static uint8_t* VGA_TEXT_Indexed_Draw_Line(Bitu vidstart, Bitu line) {
+    /* the snapshot form draws from TempLine itself (no panning) and returns NULL */
+    EGAVGA_TEXT_Combined_Draw_Line<MCH_RAW_SNAPSHOT,uint8_t>(TempLine,vidstart,line);
+    return TempLine;
+}
+#endif
+
 extern bool pc98_attr4_graphic;
 extern uint8_t GDC_display_plane;
 extern uint8_t GDC_display_plane_pending;
@@ -4400,7 +4472,7 @@ again:
                     memxor_greendotted_16bpp((uint16_t*)TempLine,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
                 vga_3da_polled = false;
             }
-            RENDER_DrawLine(TempLine);
+            RENDER_DRAWLINE_PROF(TempLine);
         } else {
             if ((CaptureState & CAPTURE_RAWIMAGE) && VGA_DrawRawLine && rawshot.capturing) {
                 if (rawshot.render_y < rawshot.image_height && rawshot.image != NULL) {
@@ -4458,7 +4530,7 @@ again:
                 }
             }
 
-            RENDER_DrawLine(data);
+            RENDER_DRAWLINE_PROF(data);
         }
     }
 
@@ -4532,7 +4604,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
     if (!skiprender) {
         if (GCC_UNLIKELY(vga.attr.disabled && !vga.dosboxig.svga && !Mach8_DisplayActive()/*the 8514/A picture does not go through the VGA*/)) {
             memset(TempLine, 0, TempLineSize);
-            RENDER_DrawLine(TempLine);
+            RENDER_DRAWLINE_PROF(TempLine);
         } else {
             Bitu address = vga.draw.address;
             if (machine != MCH_EGA) {
@@ -4560,7 +4632,7 @@ static void VGA_DrawEGASingleLine(Bitu /*blah*/) {
             uint8_t * data=VGA_DrawLine(address, vga.draw.address_line ); 
             if (video_debug_overlay && vga.draw.width < render.src.width) VGA_DrawDebugLine(data+(vga.draw.width*((vga.draw.bpp+7u)>>3u)),render.src.width-vga.draw.width);
 
-            RENDER_DrawLine(data);
+            RENDER_DRAWLINE_PROF(data);
         }
     }
 
@@ -4939,7 +5011,7 @@ void VGA_DebugOverlay() {
     if (vga.draw.lines_done < vga.draw.lines_total) return;
 
     for (unsigned int y=0;y < VGA_debug_screen_h && render.scale.inLine < render.src.height;y++)
-        RENDER_DrawLine(VGA_debug_screen+(y*VGA_debug_screen_stride));
+        RENDER_DRAWLINE_PROF(VGA_debug_screen+(y*VGA_debug_screen_stride));
 }
 
 EGAMonitorMode egaMonitorMode(void);
@@ -7129,6 +7201,7 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 		// TODO
 	}
 
+
 #if 0//DEBUG
 	if (vga.draw.draw_base_size != 0) {
 		LOG(LOG_MISC,LOG_DEBUG)("VGA draw mem planar check 0x%x-0x%x",
@@ -7681,6 +7754,12 @@ void VGA_CheckScanLength(void) {
 	}
 }
 
+#ifdef C_AAR
+/* Set by the mode setup when an SVGA 256-colour mode (M_LIN8) is drawn as
+ * palette indices; the line functions below must then stay 8-bit. */
+static bool vga_lin8_indexed = false;
+#endif
+
 void VGA_ActivateHardwareCursor(void) {
 	bool hwcursor_active=false;
 
@@ -7702,6 +7781,15 @@ void VGA_ActivateHardwareCursor(void) {
 	 * (Whiplash hides the mouse cursor during races but keeps its 320x200 game view in the overlay.) */
 	const bool s3_streams = (svgaCard == SVGA_S3Trio && (s3Card == S3_Trio64V || s3Card >= S3_ViRGE));
 	const bool linear_mode = (vga.mode == M_LIN8 || vga.mode == M_LIN15 || vga.mode == M_LIN16 || vga.mode == M_LIN24 || vga.mode == M_LIN32);
+
+#ifdef C_AAR
+	if (vga.mode == M_LIN8 && vga_lin8_indexed) {
+		/* the 8-bit cursor function returns the display memory itself on
+		 * lines the cursor does not touch */
+		VGA_DrawLine = hwcursor_active ? VGA_Draw_VGA_Line_HWMouse : VGA_Draw_Linear_Line;
+		return;
+	}
+#endif
 
 	if (hwcursor_active || (s3_streams && linear_mode)) {
 		switch(vga.mode) {
@@ -8579,6 +8667,15 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 					VGA_DrawLine = VGA_Draw_Xlat32_VGA_CRTC_bmode_Line;
 					VGA_DrawRawLine = VGA_RawDraw_Xlat32_VGA_CRTC_bmode_Line;
 				}
+#ifdef C_AAR
+				if (VGA_AAR_IndexedOutput() && !vga_enable_hretrace_effects) {
+					bpp = 8;
+					if (VGA_DrawLine == VGA_Draw_Xlat32_Linear_Line)
+						VGA_DrawLine = VGA_Draw_Linear_Line;
+					else
+						VGA_DrawLine = VGA_Draw_Indexed_VGA_CRTC_bmode_Line;
+				}
+#endif
 				break;
 			case M_LIN8:
 				bpp = 32;
@@ -8590,6 +8687,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 				else
 					pix_per_char = 4;
 
+#ifdef C_AAR
+				/* indexed output; not with the S3 streams overlay (it is mixed in as RGB)
+				 * nor the retrace effect (it needs the copy the 32-bit function makes) */
+				vga_lin8_indexed = VGA_AAR_IndexedOutput() && !vga_enable_hretrace_effects &&
+					!(svgaCard == SVGA_S3Trio && (s3Card == S3_Trio64V || s3Card >= S3_ViRGE));
+				if (vga_lin8_indexed) bpp = 8;
+#endif
 				VGA_ActivateHardwareCursor();
 				break;
 			case M_LIN24:
@@ -8658,6 +8762,12 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 						VGA_DrawRawLine = VGA_RawDraw_VGA_Planar_Xlat32_Line;
 					}
 					bpp = 32;
+#ifdef C_AAR
+					if (VGA_DrawLine == VGA_Draw_VGA_Planar_Xlat32_Line && VGA_AAR_IndexedOutput()) {
+						VGA_DrawLine = VGA_Draw_VGA_Planar_Indexed_Line;
+						bpp = 8;
+					}
+#endif
 				}
 				break;
 			case M_CGA16:
@@ -8778,6 +8888,13 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 					VGA_DrawLine = VGA_TEXT_Xlat32_Draw_Line;
 					VGA_DrawRawLine = VGA_TEXT_Xlat32_RawDraw_Line;
 					bpp = 32;
+#ifdef C_AAR
+					if (VGA_AAR_IndexedOutput() &&
+					    !((vga.attr.mode_control & 0x40) && enable_supermegazeux_256colortext)) {
+						VGA_DrawLine = VGA_TEXT_Indexed_Draw_Line;
+						bpp = 8;
+					}
+#endif
 				}
 				break;
 			case M_HERC_GFX:
