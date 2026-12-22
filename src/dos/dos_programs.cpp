@@ -85,7 +85,7 @@
 typedef char host_cnv_char_t;
 host_cnv_char_t *CodePageGuestToHost(const char *s);
 #endif
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(DOSBOX_AAR_IMAGE)
 #include "../libs/tinyfiledialogs/tinyfiledialogs.h"
 #elif !defined(HX_DOS)
 #include "../libs/tinyfiledialogs/tinyfiledialogs.c"
@@ -1491,6 +1491,15 @@ public:
             bool is_physfs = temp_line.find(':',((temp_line[0]|0x20) >= 'a' && (temp_line[0]|0x20) <= 'z')?2:0) != std::string::npos;
 #else
             bool is_physfs = false;
+#endif
+#if defined(DOSBOX_AAR_IMAGE)
+            /* On AmigaDOS "DH1:Games" is a volume path: an archive only when the part before */
+            /* the colon is a file. */
+            if (is_physfs) {
+                struct stat archive;
+                const std::string before = temp_line.substr(0, temp_line.find(':', 2));
+                if (stat(before.c_str(), &archive) != 0 || !S_ISREG(archive.st_mode)) is_physfs = false;
+            }
 #endif
             struct stat test;
             //Win32 : strip tailing backslashes

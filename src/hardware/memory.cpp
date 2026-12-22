@@ -355,6 +355,17 @@ private:
 };
 
 class ROMPageHandler : public RAMPageHandler {
+    /* Some programs write to ROM in a loop (Speedsys does, millions of times,
+     * while it shows its results). One line per write makes them crawl and
+     * buries the log, so only the first writes are reported. */
+    static void LogRomWrite(PhysPt addr,uint32_t val) {
+        static unsigned int reported = 0;
+        if (reported < 32u) {
+            LOG(LOG_CPU,LOG_ERROR)("Write %x to rom at lin=%x phys=%llx",(int)val,(int)addr,(unsigned long long)PAGING_GetPhysicalAddress64(addr));
+            if (++reported == 32u)
+                LOG(LOG_CPU,LOG_ERROR)("Further writes to rom are not reported");
+        }
+    }
 public:
     ROMPageHandler() {
         flags=PFLAG_READABLE|PFLAG_HASROM;
@@ -363,19 +374,19 @@ public:
         if (IS_PC98_ARCH && (addr & ~0x7FFF) == 0xE0000u)
             { /* Many PC-98 games and programs will zero 0xE0000-0xE7FFF whether or not the 4th bitplane is mapped */ }
         else
-            LOG(LOG_CPU,LOG_ERROR)("Write %x to rom at lin=%x phys=%llx",(int)val,(int)addr,(unsigned long long)PAGING_GetPhysicalAddress64(addr));
+            LogRomWrite(addr,(uint32_t)val);
     }
     void writew(PhysPt addr,uint16_t val) override {
         if (IS_PC98_ARCH && (addr & ~0x7FFF) == 0xE0000u)
             { /* Many PC-98 games and programs will zero 0xE0000-0xE7FFF whether or not the 4th bitplane is mapped */ }
         else
-            LOG(LOG_CPU,LOG_ERROR)("Write %x to rom at lin=%x phys=%llx",(int)val,(int)addr,(unsigned long long)PAGING_GetPhysicalAddress64(addr));
+            LogRomWrite(addr,(uint32_t)val);
     }
     void writed(PhysPt addr,uint32_t val) override {
         if (IS_PC98_ARCH && (addr & ~0x7FFF) == 0xE0000u)
             { /* Many PC-98 games and programs will zero 0xE0000-0xE7FFF whether or not the 4th bitplane is mapped */ }
         else
-            LOG(LOG_CPU,LOG_ERROR)("Write %x to rom at lin=%x phys=%llx",(int)val,(int)addr,(unsigned long long)PAGING_GetPhysicalAddress64(addr));
+            LogRomWrite(addr,(uint32_t)val);
     }
 };
 
@@ -440,6 +451,10 @@ static unsigned int MEM_ISA_Callout(Bitu &ret,PageHandler* &f,Bitu page) {
     return MEM_Gen_Callout<MEM_TYPE_ISA>(ret,f,page);
 }
 
+// goes up whenever what MEM_GetPageHandler() answers for some page may have
+// changed (the paging code keeps answers across a switch to user mode)
+uint32_t mem_handler_serial = 0;
+
 static PageHandler *MEM_SlowPath(Bitu page) {
     PageHandler *f = &unmapped_page_handler;
     unsigned int match = 0;
@@ -490,12 +505,14 @@ static PageHandler *MEM_SlowPath(Bitu page) {
 }
 
 void MEM_RegisterHandler(Bitu phys_page,PageHandler * handler,Bitu page_range) {
+    mem_handler_serial++;
     assert((phys_page+page_range) <= memory.handler_pages);
     MEM_MapChanged(phys_page,page_range);
     while (page_range--) memory.phandlers[phys_page++]=handler;
 }
 
 void MEM_InvalidateCachedHandler(Bitu phys_page,Bitu range) {
+    mem_handler_serial++;
     assert((phys_page+range) <= memory.handler_pages);
     MEM_MapChanged(phys_page,range);
     while (range--) memory.phandlers[phys_page++]=NULL;
@@ -927,6 +944,7 @@ void MEM_SetPageHandler(Bitu phys_page,Bitu pages,PageHandler * handler) {
 }
 
 void MEM_ResetPageHandler_RAM(Bitu phys_page, Bitu pages) {
+    mem_handler_serial++;
     PageHandler *ram_ptr = (PageHandler*)(&ram_page_handler);
     MEM_MapChanged(phys_page,pages);
     for (;pages>0;pages--) {
@@ -1824,6 +1842,7 @@ static void write_pc98_a20(Bitu port,Bitu val,Bitu iolen) {
 
 #if !defined(OSFREE)
 void RemoveEMSPageFrame(void) {
+    mem_handler_serial++;
     LOG(LOG_MISC,LOG_DEBUG)("Removing EMS page frame");
 
     if(IS_PC98_ARCH || IS_J3100) {
@@ -1842,6 +1861,7 @@ void RemoveEMSPageFrame(void) {
 #endif
 
 void PreparePCJRCartRom(void) {
+    mem_handler_serial++;
     LOG(LOG_MISC,LOG_DEBUG)("Preparing mapping for PCjr cartridge ROM");
 
     /* Setup rom at 0xd0000-0xe0000 */
@@ -1853,6 +1873,7 @@ void PreparePCJRCartRom(void) {
 
 /* how to use: unmap_physmem(0xA0000,0xBFFFF) to unmap 0xA0000 to 0xBFFFF */
 bool MEM_unmap_physmem(Bitu start,Bitu end) {
+    mem_handler_serial++;
     Bitu p;
 
     if (start & 0xFFF)
@@ -1874,6 +1895,7 @@ bool MEM_unmap_physmem(Bitu start,Bitu end) {
 }
 
 bool MEM_map_RAM_physmem(Bitu start,Bitu end) {
+    mem_handler_serial++;
     Bitu p;
     PageHandler *ram_ptr = (PageHandler*)(&ram_page_handler);
 
@@ -1902,6 +1924,7 @@ bool MEM_map_RAM_physmem(Bitu start,Bitu end) {
 }
 
 bool MEM_map_ROM_physmem(Bitu start,Bitu end) {
+    mem_handler_serial++;
     Bitu p;
 
     if (start & 0xFFF)
@@ -1929,6 +1952,7 @@ bool MEM_map_ROM_physmem(Bitu start,Bitu end) {
 }
 
 bool MEM_map_ROM_alias_physmem(Bitu start,Bitu end) {
+    mem_handler_serial++;
     Bitu p;
 
     if (start & 0xFFF)
@@ -2354,6 +2378,7 @@ bool alloc_mem_file() {
 #endif
 
 void Init_RAM() {
+    mem_handler_serial++;
     Section_prop * section=static_cast<Section_prop *>(control->GetSection("dosbox"));
     Bitu i;
 
@@ -2571,6 +2596,7 @@ void Init_RAM() {
 /* ROM BIOS emulation will call this to impose an additional cap on RAM
  * to make sure the upper alias of the ROM BIOS has room. */
 void MEM_cut_RAM_up_to(Bitu addr) {
+    mem_handler_serial++;
     Bitu pages = addr >> 12ul;
 
     if (memory.reported_pages > pages) {
@@ -2747,6 +2773,7 @@ void Init_MemHandles() {
 }
 
 void Init_MemoryAccessArray() {
+    mem_handler_serial++;
     Bitu i;
 
     /* HACK: need to zero these! */
@@ -2787,6 +2814,7 @@ void Init_MemoryAccessArray() {
 }
 
 void Init_PCJR_CartridgeROM() {
+    mem_handler_serial++;
     Bitu i;
 
     // log
@@ -3024,6 +3052,7 @@ private:
 
 	void setBytes(std::istream& stream) override
 	{
+		mem_handler_serial++;
 		uint8_t pagehandler_idx[0x40000];
 		void *old_ptrs[4];
 

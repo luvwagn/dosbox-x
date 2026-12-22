@@ -432,6 +432,15 @@ extern bool DOSBox_Paused(), isDBCSCP(), InitCodePage();
 //For trying other delays
 #define wrap_delay(a) SDL_Delay(a)
 
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+#define AARPROF_BEGIN(t) uint64_t t = aarprof_begin()
+#define AARPROF_END(sec, t) aarprof_end(sec, t)
+#else
+#define AARPROF_BEGIN(t) do { } while (0)
+#define AARPROF_END(sec, t) do { } while (0)
+#endif
+
 static Uint32 SDL_ticks_last = 0,SDL_ticks_next = 0;
 
 static Bitu Normal_Loop(void) {
@@ -483,14 +492,21 @@ static Bitu Normal_Loop(void) {
                     return dret;
             }
 #endif
-            if (PIC_RunQueue()) {
+            AARPROF_BEGIN(aarprof_pic);
+            const bool pic_more = PIC_RunQueue();
+            AARPROF_END(AARPROF_PIC, aarprof_pic);
+            if (pic_more) {
                 /* now is the time to check for the NMI (Non-maskable interrupt) */
                 CPU_Check_NMI();
 
                 saved_allow = dosbox_allow_nonrecursive_page_fault;
                 dosbox_allow_nonrecursive_page_fault = true;
                 /* CPU_Debug_Run: DR0-DR3 breakpoints enabled (see cpu.cpp) */
-                ret = GCC_UNLIKELY(cpu_dbg_active) ? CPU_Debug_Run() : (*cpudecoder)();
+                {
+                    AARPROF_BEGIN(aarprof_t);
+                    ret = GCC_UNLIKELY(cpu_dbg_active) ? CPU_Debug_Run() : (*cpudecoder)();
+                    AARPROF_END(AARPROF_CPU, aarprof_t);
+                }
                 dosbox_allow_nonrecursive_page_fault = saved_allow;
 
                 if (GCC_UNLIKELY(ret<0))
@@ -505,7 +521,13 @@ static Bitu Normal_Loop(void) {
                     last_callback = (unsigned int)ret;
 
                     dosbox_allow_nonrecursive_page_fault = false;
+#ifdef C_AAR
+                    const uint64_t aarprof_cb = aarprof_begin();
                     Bitu blah = (*CallBack_Handlers[ret])();
+                    aarprof_end_callback((unsigned)ret, aarprof_cb);
+#else
+                    Bitu blah = (*CallBack_Handlers[ret])();
+#endif
                     dosbox_allow_nonrecursive_page_fault = saved_allow;
 
                     last_callback = p_last_callback;
@@ -530,12 +552,20 @@ static Bitu Normal_Loop(void) {
                     return 0;
 #endif
             } else {
-                GFX_Events();
+                {
+                    AARPROF_BEGIN(aarprof_ev);
+                    GFX_Events();
+                    AARPROF_END(AARPROF_EVENTS, aarprof_ev);
+                }
                 if (DOSBox_Paused() == false && ticksRemain > 0) {
+                    AARPROF_BEGIN(aarprof_tick);
                     TIMER_AddTick();
+                    AARPROF_END(AARPROF_TICK, aarprof_tick);
                     ticksRemain--;
                 } else {
+                    AARPROF_BEGIN(aarprof_sl);
                     increaseticks();
+                    AARPROF_END(AARPROF_SLEEP, aarprof_sl);
                     return 0;
                 }
             }
@@ -757,6 +787,12 @@ void DOSBOX_SetNormalLoop() {
 volatile int runmachine_recursion = 0;
 #endif
 
+#if (C_DYNREC)
+struct DrcFaultState { void *jmp; bool in_thunk; };	/* core_dynrec.cpp */
+DrcFaultState DRC_FaultSuspend(void);
+void DRC_FaultResume(DrcFaultState was);
+#endif
+
 void DOSBOX_RunMachine(void){
     Bitu ret;
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
@@ -771,9 +807,18 @@ void DOSBOX_RunMachine(void){
         LOG_MSG("RunMachine recursion");
 #endif
 
+#if (C_DYNREC)
+    /* a page fault in this nested loop is not one of the recompiler's generated code */
+    const DrcFaultState drc_fault_was = DRC_FaultSuspend();
+#endif
+
     do {
         ret=(*loop)();
     } while (!ret);
+
+#if (C_DYNREC)
+    DRC_FaultResume(drc_fault_was);
+#endif
 
 #ifdef DEBUG_RECURSION
     if (--runmachine_recursion < 0)
@@ -2339,6 +2384,14 @@ void DOSBOX_SetupConfigSections(void) {
     Pint->Set_help("How many frames DOSBox-X skips before drawing one.");
     Pint->SetBasic(true);
 
+#ifdef C_AAR
+    Pbool = secprop->Add_bool("indexed output",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("AAR: show 256-colour VGA modes as an 8-bit screen whose palette the graphics card looks up,\n"
+                    "instead of converting every pixel to 32-bit colour. Turn off for demos that change the\n"
+                    "picture with horizontal retrace effects.");
+    Pbool->SetBasic(true);
+#endif
+
     Pstring = secprop->Add_string("aspect", Property::Changeable::Always, "false");
     Pstring->Set_values(aspectmodes);
     Pstring->Set_help(
@@ -3330,6 +3383,32 @@ void DOSBOX_SetupConfigSections(void) {
     /* I would like "auto" as the default so FPU emulation is enabled for 486 or higher, disabled for 386 and lower.
      * However it is better to always emulate the FPU (default "true") like DOSBox SVN to remain compatible with
      * existing dosbox.conf files. */
+    Pbool = secprop->Add_bool("dynrec known flags branch",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a conditional jump that directly follows a compare, test or\n"
+                    "other arithmetic instruction tests that instruction's operands with the host's own compare\n"
+                    "instead of calling a flag function. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("dynrec inline flags",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (ARM hosts): 32-bit ADD, SUB, CMP, AND, OR, XOR and TEST store their lazy\n"
+                    "flags inline instead of calling a function, and a conditional jump that follows branches on\n"
+                    "the host's flags. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("dynrec return cache",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a near RET finds the block to continue with in a small table\n"
+                    "and jumps to it, instead of returning to the dispatcher. Turn off to rule it out when a program misbehaves.");
+    Pbool = secprop->Add_bool("paging keep ring switch entries",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Paging: the page mappings that a switch to user mode takes away are kept and put back on the\n"
+                    "switch back to supervisor mode, instead of being worked out again from the page handlers on\n"
+                    "every ring switch. Turn off to rule it out when a protected-mode operating system misbehaves.");
+    Pbool = secprop->Add_bool("dynrec nonrecursive page fault",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("Dynamic recompiler (dynamic_rec, ARM hosts): a page fault in a function called from generated code\n"
+                    "(string instructions, PUSHA, FPU operands, far calls ...) is raised for the instruction, which is\n"
+                    "executed again afterwards, instead of running the guest's handler in a nested loop. Operating\n"
+                    "systems whose handler does not return to the instruction need this.");
+#ifdef C_AAR
+    Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
+    Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"
+                    "double precision when all FPU exceptions are masked. Much faster on ARM; the\n"
+                    "precision (inexact) flag is then not updated. Other cases use the exact code.");
+#endif
     Pstring = secprop->Add_string("fpu",Property::Changeable::Always,"true");
     Pstring->Set_help("Enable FPU emulation");
     Pstring->Set_values(fpu_settings);

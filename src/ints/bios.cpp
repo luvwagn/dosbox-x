@@ -12607,6 +12607,7 @@ startfunction:
 
         BIOS_Int10RightJustifiedPrint(x,y,msg);
 
+#if C_LIBPNG /* the BIOS logo is a PNG: without libpng, no logo */
         {
             png_bytep rows[1];
             unsigned char *row = NULL;/*png_width*/
@@ -12765,6 +12766,7 @@ startfunction:
             if (png_context) png_destroy_read_struct(&png_context,&png_info,&png_end);
             if (png_fp) fclose(png_fp);
         }
+#endif // C_LIBPNG
 
         if (machine == MCH_PC98 && textsplash) {
             unsigned int bo, lastline = 7;

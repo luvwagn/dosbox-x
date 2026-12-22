@@ -733,6 +733,10 @@ extern ClockDomain clockdom_DOSBox_cycles;
 //#define DEBUG_CPU_CYCLE_OVERRUN
 //#define DEBUG_PIC_IRQCHECK_VS_IRR
 
+#ifdef C_AAR
+#include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
+#endif
+
 bool PIC_RunQueue(void) {
 #if C_DEBUG
     bool IsDebuggerActive(void);
@@ -770,8 +774,15 @@ bool PIC_RunQueue(void) {
             pic_queue.next_entry=entry->next;
             srv_lag = entry->index;
 
-            if (entry->pic_event != NULL)
+            if (entry->pic_event != NULL) {
+#ifdef C_AAR
+                const uint64_t aarprof_t = aarprof_begin();
                 (entry->pic_event)(entry->value); // call the event handler
+                aarprof_end_event((const void *)entry->pic_event, aarprof_t);
+#else
+                (entry->pic_event)(entry->value); // call the event handler
+#endif
+            }
             else
                 LOG(LOG_MISC,LOG_WARN)("PIC: Event in queue with NULL handler"); // This can happen after save state / load state
 

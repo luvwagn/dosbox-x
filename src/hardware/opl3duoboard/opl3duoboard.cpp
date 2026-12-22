@@ -18,7 +18,7 @@ void Opl3DuoBoard::connect(const char* port) {
 	comport = nullptr;
 	if (SERIAL_open(port, &comport)) {
 		SERIAL_setCommParameters(comport, 115200, 'n', SERIAL_1STOP, 8);
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 		resetBuffer();
 		stopOPL3DuoThread = false;
 		thread = std::thread(&Opl3DuoBoard::writeBuffer,this);
@@ -34,7 +34,7 @@ void Opl3DuoBoard::disconnect() {
     	printf("OPL3 Duo! Board: Disconnect\n");
 	#endif
 
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
     // Stop buffer thread after resetting the OPL3 Duo board.
     if(thread.joinable()) {
         reset();
@@ -87,7 +87,7 @@ void Opl3DuoBoard::write(uint32_t reg, uint8_t val) {
     SERIAL_sendchar(comport, (reg >> 6) | 0x80);
 	SERIAL_sendchar(comport, ((reg & 0x3f) << 1) | (val >> 7));
 	SERIAL_sendchar(comport, val & 0x7f);
-#elif !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
+#elif !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR))
 	sendBuffer.push((reg >> 6) | 0x80);
 	sendBuffer.push(((reg & 0x3f) << 1) | (val >> 7));
 	sendBuffer.push((val & 0x7f));
@@ -101,7 +101,7 @@ void Opl3DuoBoard::write(uint32_t reg, uint8_t val) {
 }
 
 void Opl3DuoBoard::writeBuffer() {
-#if !defined(HX_DOS) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR)) 
+#if !defined(HX_DOS) && !defined(C_AAR) && !(defined(__MINGW32__) && !defined(__MINGW64_VERSION_MAJOR)) 
 
 	#if !defined(MACOS)
 	/* Note:(josephillips85) This is a workaround to fix the thread stop issue presented on MacOS

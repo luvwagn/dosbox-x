@@ -18,6 +18,7 @@
 
 
 #include "dosbox.h"
+extern uint32_t mem_handler_serial;	// memory.cpp: MEM_GetPageHandler() may answer differently now
 #include "inout.h"
 #include "logging.h"
 #include "mem.h"
