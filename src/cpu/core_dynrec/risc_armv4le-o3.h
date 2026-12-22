@@ -1932,4 +1932,113 @@ static DRC_PTR_SIZE_IM gen_lazyflags_jcc(unsigned int cc,Bitu ftype) {
 	}
 	return (DRC_PTR_SIZE_IM)cache.pos-4;
 }
+
+
+/* Block exits whose target is only known at run time (near RET, JMP/CALL Ev, far transfers, INT,
+ * mode changes; dyn_return(BR_Normal)) jump to a shared stub instead of returning to the run loop.
+ * The stub looks the linear CS:EIP up in drc_dispatch, which the run loop fills, and jumps to the
+ * code of the entry when the TLB read handler of its page is still the code page the block was
+ * found in. (As the ARMv8 backend's, see risc_armv8le.h.) */
+#define DRC_DISPATCH
+#define DRC_DISPATCH_FORGET
+#define DRC_DISPATCH_SIZE 2048u
+static struct DrcDispatchEntry {
+	uint32_t lin;
+	void * handler;			// the block's code page; never a TLB read handler when free
+	uint8_t * xstart;		// the block's code, executable address
+	CacheBlockDynRec * block;
+} drc_dispatch[DRC_DISPATCH_SIZE];
+static_assert(sizeof(DrcDispatchEntry)==16,"the stub indexes drc_dispatch with lsl #4");
+static uint8_t * drc_dispatch_stub = nullptr;	/* executable address */
+static void * const drc_dispatch_free = (void*)(uintptr_t)1;
+
+static INLINE void gen_dispatch_note(uint32_t lin,CacheBlockDynRec * block) {
+	const uint32_t idx = (lin ^ (lin >> 11u)) & (DRC_DISPATCH_SIZE - 1u);
+	DrcDispatchEntry &e = drc_dispatch[idx];
+	e.lin = lin;
+	e.handler = block->page.handler;
+	e.xstart = block->cache.xstart;
+	e.block = block;
+	block->dispatch_slot = idx + 1u;
+}
+
+static void gen_dispatch_forget(CacheBlockDynRec * block) {
+	if (!block->dispatch_slot) return;
+	DrcDispatchEntry &e = drc_dispatch[block->dispatch_slot - 1u];
+	if (e.block == block) {
+		e.handler = drc_dispatch_free;
+		e.block = nullptr;
+	}
+	block->dispatch_slot = 0;
+}
+
+/* the lookup at cache.pos (the link block page): jumps to the block on a hit and falls
+ * through on a miss, where the caller emits the BR_Normal return */
+static void gen_dispatch_init(void) {
+	DrcInlineMemFix fix;
+	for (Bitu i=0;i<DRC_DISPATCH_SIZE;i++) {
+		drc_dispatch[i].lin = 0;
+		drc_dispatch[i].handler = drc_dispatch_free;
+		drc_dispatch[i].xstart = nullptr;
+		drc_dispatch[i].block = nullptr;
+	}
+	drc_dispatch_stub=(uint8_t*)cache_rwtox(cache.pos);
+
+	gen_im_ld(temp1, &Segs.phys[cs], 4);					// ldr temp1, [cs base]
+	gen_im_ld(temp2, &reg_eip, 4);						// ldr temp2, [eip]
+	cache_addd( ADD_REG_LSL_IMM(temp1, temp1, temp2, 0) );			// add temp1, temp1, temp2: linear CS:EIP
+	cache_addd( IM_EOR_LSR(temp2, temp1, temp1, 11) );			// eor temp2, temp1, temp1, lsr #11
+	cache_addd( MOV_REG_LSL_IMM(temp2, temp2, 21) );			// mov temp2, temp2, lsl #21
+	cache_addd( MOV_REG_LSR_IMM(temp2, temp2, 21) );			// mov temp2, temp2, lsr #21: & (DRC_DISPATCH_SIZE-1)
+	gen_mov_dword_to_reg_imm(temp3, (uint32_t)&drc_dispatch[0]);		// temp3 = drc_dispatch
+	cache_addd( ADD_REG_LSL_IMM(temp3, temp3, temp2, 4) );			// add temp3, temp3, temp2, lsl #4: the entry
+	cache_addd( MOV_REG_LSR_IMM(HOST_a3, temp1, 12) );			// mov a3, temp1, lsr #12: the page
+	cache_addd( ADD_IMM(HOST_a4, DRC_TLB_READ, 2, 10) );			// add a4, r9, #0x800000: the read handlers
+	cache_addd( LDR_REG_LSL_IMM(HOST_a4, HOST_a4, HOST_a3, 2) );		// ldr a4, [a4, a3, lsl #2]
+	cache_addd( LDR_IMM(HOST_a3, temp3, 0) );				// ldr a3, [temp3]: entry.lin
+	cache_addd( IM_CMP_REG(HOST_a3, temp1) );				// cmp a3, temp1
+	gen_im_jcc(fix, B_COND(DRC_CC_NE));					// bne miss
+	cache_addd( LDR_IMM(HOST_a3, temp3, 4) );				// ldr a3, [temp3, #4]: entry.handler
+	cache_addd( IM_CMP_REG(HOST_a4, HOST_a3) );				// cmp a4, a3
+	gen_im_jcc(fix, B_COND(DRC_CC_NE));					// bne miss
+	cache_addd( LDR_IMM(HOST_pc, temp3, 8) );				// ldr pc, [temp3, #8]: entry.xstart
+	gen_im_fill_all(fix);
+}
+
+/* b to the dispatch stub (between executable addresses of the code cache) */
+static void gen_dispatch_jmp(void) {
+	const int32_t diff = (int32_t)(drc_dispatch_stub - ((uint8_t*)cache_rwtox(cache.pos) + 8));
+	cache_addd( B_COND(DRC_CC_AL) | (((uint32_t)diff >> 2) & 0x00ffffffu) );	// b drc_dispatch_stub
+}
+
+
+/* Linked block exits branch directly: each exit starts with a slot (dyn_jmp_link) that is a nop
+ * while the exit is not linked, so the indirect jump through link[].to that follows runs, and a
+ * "b" to the linked block once it is (gen_link_patch, called by LinkTo and when a link is
+ * undone). Not done when the code cache is switched with mprotect (no writable alias), where
+ * the slot stays a nop. */
+#define DRC_LINK_PATCH
+
+static void gen_link_site(void) {
+	cache_addd( NOP );
+}
+
+static void gen_link_patch(CacheBlockDynRec * from,Bitu index) {
+	uint8_t * site=from->link[index].site;
+	if (site==nullptr || dyncore_method==DYNCOREM_MPROTECT_RW_RX) return;
+	uint32_t ins=NOP;
+	const CacheBlockDynRec * to=from->link[index].to;
+	if (to!=&link_blocks[index]) {
+		const int32_t diff=(int32_t)(to->cache.xstart-((uint8_t*)cache_rwtox(site)+8));
+		if ((diff >= -(1 << 25)) && (diff < (1 << 25))) ins=B_COND(DRC_CC_AL) | (((uint32_t)diff >> 2) & 0x00ffffffu);
+	}
+	if (*(uint32_t*)site==ins) return;
+	*(uint32_t*)site=ins;
+#if defined(C_AAR)
+	cache_block_closing(site,4);
+#else
+	uint8_t * xsite=(uint8_t*)cache_rwtox(site);
+	__builtin___clear_cache((char*)xsite,(char*)(xsite+4));
+#endif
+}
 #endif
