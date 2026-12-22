@@ -47,6 +47,9 @@
 // register that holds byte-accessible temporary values
 #define FC_TMP_BA2 HOST_a2
 
+// holds &paging.tlb.read[0] (ARMv7: the inline memory accesses, gen_mem_inline)
+#define DRC_TLB_READ HOST_v6
+
 // temporary register for LEA
 #define TEMP_REG_DRC HOST_v2
 
@@ -929,7 +932,11 @@ static void INLINE gen_fill_branch_long(uint32_t data) {
 
 static void gen_run_code(void) {
 #if C_TARGETCPU == ARMV7LE
-	cache_addd(0xe92d4df0);			// stmfd sp!, {v1-v5,v7,v8,lr}
+	// v6 (r9) holds the TLB for the inline memory accesses (gen_mem_inline); a4 is
+	// pushed with it to keep sp 8-byte aligned
+	cache_addd(0xe92d4ff8);			// stmfd sp!, {a4,v1-v8,lr}
+	cache_addd( MOVW(DRC_TLB_READ, ((uint32_t)&paging.tlb.read[0]) & 0xffff) );      // movw r9, #(&paging.tlb.read & 0xffff)
+	cache_addd( MOVT(DRC_TLB_READ, ((uint32_t)&paging.tlb.read[0]) >> 16) );      // movt r9, #(&paging.tlb.read >> 16)
 
 	cache_addd( MOVW(FC_SEGS_ADDR, ((uint32_t)&Segs) & 0xffff) );      // movw FC_SEGS_ADDR, #(&Segs & 0xffff)
 	cache_addd( MOVT(FC_SEGS_ADDR, ((uint32_t)&Segs) >> 16) );      // movt FC_SEGS_ADDR, #(&Segs >> 16)
@@ -978,7 +985,11 @@ static void gen_run_code(void) {
 
 // return from a function
 static void gen_return_function(void) {
+#if C_TARGETCPU == ARMV7LE
+	cache_addd(0xe8bd8ff8);			// ldmfd sp!, {a4,v1-v8,pc}
+#else
 	cache_addd(0xe8bd8df0);			// ldmfd sp!, {v1-v5,v7,v8,pc}
+#endif
 }
 
 #ifdef DRC_FLAGS_INVALIDATION
@@ -1321,4 +1332,324 @@ static void gen_mov_regbyte_from_reg_low(HostReg src_reg,Bitu index) {
 	cache_addd( STRB_IMM(src_reg, FC_REGS_ADDR, index) );      // strb src_reg, [FC_REGS_ADDR, #index]
 }
 
+#endif
+
+
+#if C_TARGETCPU == ARMV7LE
+/* Inline fast path for guest memory accesses (as the x86-64 and ARMv8 backends', see
+ * risc_armv8le.h): the segment limit check of the *_seg_drc helpers and the TLB lookup of the
+ * *_checked_drc helpers, done in the generated code. Anything the fast compares cannot decide
+ * (a segment that needs the slow limit or type check, an access past the limit or crossing a
+ * page, a page without a direct TLB pointer) branches to the slow path, the helper call the
+ * decoder emits right after gen_mem_inline. Uses temp1-temp3, a3, a4 and lr (the slow path's C
+ * call clobbers the caller-saved ones) and the destination register of a read. The TLB is in
+ * DRC_TLB_READ (gen_run_code); the write table follows the read table. */
+#define DRC_INLINE_MEM
+
+#define DRC_IM_NOSEG	0xFFu
+
+#define DRC_CC_EQ 0x0
+#define DRC_CC_NE 0x1
+#define DRC_CC_CS 0x2
+#define DRC_CC_CC 0x3
+#define DRC_CC_MI 0x4
+#define DRC_CC_PL 0x5
+#define DRC_CC_VS 0x6
+#define DRC_CC_VC 0x7
+#define DRC_CC_HI 0x8
+#define DRC_CC_LS 0x9
+#define DRC_CC_GE 0xa
+#define DRC_CC_LT 0xb
+#define DRC_CC_GT 0xc
+#define DRC_CC_LE 0xd
+#define DRC_CC_AL 0xe
+#define B_COND(cond) (0x0a000000u + ((uint32_t)(cond) << 28) )		// b<cond>, offset filled later
+#define IM_LDR_REG(rt, rn, rm)  (0xe7900000u + ((rt) << 12) + ((rn) << 16) + (rm))	// ldr rt, [rn, rm]
+#define IM_LDRB_REG(rt, rn, rm) (0xe7d00000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define IM_LDRH_REG(rt, rn, rm) (0xe19000b0u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define IM_STR_REG(rt, rn, rm)  (0xe7800000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define IM_STRB_REG(rt, rn, rm) (0xe7c00000u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define IM_STRH_REG(rt, rn, rm) (0xe18000b0u + ((rt) << 12) + ((rn) << 16) + (rm))
+#define IM_CMP_REG(rn, rm) (0xe1500000u + ((rn) << 16) + (rm))			// cmp rn, rm
+#define IM_ADDS_IMM(rd, rn, imm) (0xe2900000u + ((rd) << 12) + ((rn) << 16) + (imm))	// adds rd, rn, #imm (imm < 256)
+#define IM_ADDS_REG(rd, rn, rm) (0xe0900000u + ((rd) << 12) + ((rn) << 16) + (rm))	// adds rd, rn, rm
+#define IM_SUBS_IMM(rd, rn, imm) (0xe2500000u + ((rd) << 12) + ((rn) << 16) + (imm))	// subs rd, rn, #imm (imm < 256)
+
+// a list of forward branches to the same place (the slow path), filled by gen_im_fill_all
+struct DrcInlineMemFix {
+	uint8_t* pos[16];
+	unsigned int count = 0;
+};
+
+// fill the forward branch at pos to go to cache.pos
+static void gen_im_patch(uint8_t* pos) {
+	const uint32_t ins = *(uint32_t*)pos;
+	*(uint32_t*)pos = (ins & 0xff000000u) | ((((uint32_t)(cache.pos - (pos + 8))) >> 2) & 0x00ffffffu);
+}
+
+static void gen_im_fill(uint8_t* pos) {
+	gen_im_patch(pos);
+}
+
+// emit a branch (opcode with a zero offset) to the slow path, filled by gen_im_fill_all
+static void gen_im_jcc(DrcInlineMemFix& fix, uint32_t op) {
+	if (fix.count >= 16) E_Exit("dynrec inline memory access: too many branches");
+	fix.pos[fix.count++] = cache.pos;
+	cache_addd( op );
+}
+
+static void gen_im_fill_all(DrcInlineMemFix& fix) {
+	for (unsigned int i=0;i<fix.count;i++) gen_im_patch(fix.pos[i]);
+}
+
+// emit "b" with the offset filled later (gen_im_fill), returns its position
+static uint8_t* gen_im_b(void) {
+	uint8_t* pos = cache.pos;
+	cache_addd( B_COND(DRC_CC_AL) );
+	return pos;
+}
+
+// emit "b target" (a position already emitted)
+static void gen_im_b_to(const uint8_t* target) {
+	cache_addd( B_COND(DRC_CC_AL) | ((((uint32_t)(target - (cache.pos + 8))) >> 2) & 0x00ffffffu) );
+}
+
+// load size (1, 2, 4) bytes of static data into reg (zero extended); may use temp1
+static void gen_im_ld(HostReg reg, const void* data, Bitu size) {
+	if (gen_mov_memval_to_reg(reg, (void*)data, size)) return;
+	gen_mov_dword_to_reg_imm(temp1, (uint32_t)data);
+	if (size==1) cache_addd( LDRB_IMM(reg, temp1, 0) );
+	else if (size==2) cache_addd( LDRH_IMM(reg, temp1, 0) );
+	else cache_addd( LDR_IMM(reg, temp1, 0) );
+}
+
+// store size bytes of reg into static data; may use temp1
+static void gen_im_st(HostReg reg, const void* data, Bitu size) {
+	if (gen_mov_memval_from_reg(reg, (void*)data, size)) return;
+	gen_mov_dword_to_reg_imm(temp1, (uint32_t)data);
+	if (size==1) cache_addd( STRB_IMM(reg, temp1, 0) );
+	else if (size==2) cache_addd( STRH_IMM(reg, temp1, 0) );
+	else cache_addd( STR_IMM(reg, temp1, 0) );
+}
+
+// true if neither register is one the fast path uses itself
+static bool gen_im_regs_ok(HostReg a, HostReg b) {
+	return a != temp1 && a != temp2 && a != temp3 && b != temp1 && b != temp2 && b != temp3;
+}
+
+/* The page and TLB part of the fast path: the size byte access at the linear address in addr,
+ * a read into reg (zero extended) or a write of reg; branches to the slow path go into fix (a
+ * page crossing into crossfix when given). rmw (reads only): the page must also have a direct
+ * write pointer, so the write that follows cannot fault. Uses temp1 and temp2. */
+static void gen_im_tlb_access(DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsigned int size,bool write,bool rmw=false,DrcInlineMemFix* crossfix=nullptr) {
+	if (size>1) {
+		// crosses a page when (addr & 0xfff) + size - 1 carries out of 12 bits
+		cache_addd( MOV_REG_LSL_IMM(temp1, addr, 20) );				// mov temp1, addr, lsl #20
+		cache_addd( 0xe3700000u + (temp1 << 16) + (uint32_t)(size - 1) + (12u << 7) );	// cmn temp1, #(size-1) << 20
+		gen_im_jcc(crossfix ? *crossfix : fix, B_COND(DRC_CC_CS));		// bcs slow
+	}
+	cache_addd( MOV_REG_LSR_IMM(temp1, addr, 12) );					// mov temp1, addr, lsr #12: the page
+	if (write || rmw) cache_addd( ADD_IMM(temp2, DRC_TLB_READ, 1, 10) );		// add temp2, r9, #0x400000: the write table
+	if (rmw && !write) {
+		cache_addd( LDR_REG_LSL_IMM(temp2, temp2, temp1, 2) );			// ldr temp2, [temp2, temp1, lsl #2]
+		cache_addd( CMP_IMM(temp2, 0, 0) );					// cmp temp2, #0
+		gen_im_jcc(fix, B_COND(DRC_CC_EQ));					// beq slow: the write could fault
+	}
+	cache_addd( LDR_REG_LSL_IMM(temp1, write ? temp2 : DRC_TLB_READ, temp1, 2) );	// ldr temp1, [table, temp1, lsl #2]
+	cache_addd( CMP_IMM(temp1, 0, 0) );						// cmp temp1, #0
+	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow: no direct pointer
+	if (write) {
+		if (size==1) cache_addd( IM_STRB_REG(reg, temp1, addr) );		// strb/strh/str reg, [temp1, addr]
+		else if (size==2) cache_addd( IM_STRH_REG(reg, temp1, addr) );
+		else cache_addd( IM_STR_REG(reg, temp1, addr) );
+	} else {
+		if (size==1) cache_addd( IM_LDRB_REG(reg, temp1, addr) );		// ldrb/ldrh/ldr reg, [temp1, addr]
+		else if (size==2) cache_addd( IM_LDRH_REG(reg, temp1, addr) );
+		else cache_addd( IM_LDR_REG(reg, temp1, addr) );
+	}
+}
+
+// the segment check part: the offset of the size byte access at the linear address in addr
+// through segment seg must be within the limit of a Segs_fast segment that allows the access.
+// flags: a register that already holds Segs_fast[seg], or HOST_pc to load it. Uses temp1-temp3.
+static void gen_im_seg_check(DrcInlineMemFix& fix,HostReg addr,unsigned int size,bool write,unsigned int seg,HostReg flags=HOST_pc) {
+	if (flags==HOST_pc) {
+		gen_im_ld(temp2, &Segs_fast[seg], 1);					// ldrb temp2, [Segs_fast+seg]
+		flags=temp2;
+	}
+	cache_addd( TST_IMM(flags, write ? 2 : 1, 0) );					// tst flags, #read 1 / write 2
+	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow
+	gen_im_ld(temp2, &Segs.phys[seg], 4);						// ldr temp2, [Segs.phys+seg]
+	cache_addd( SUB_REG_LSL_IMM(temp3, addr, temp2, 0) );				// sub temp3, addr, temp2: the offset
+	if (size>1) {
+		cache_addd( IM_ADDS_IMM(temp3, temp3, size-1) );			// adds temp3, temp3, #(size-1)
+		gen_im_jcc(fix, B_COND(DRC_CC_CS));					// bcs slow: past FFFFFFFFh
+	}
+	gen_im_ld(temp2, &Segs.limit[seg], 4);						// ldr temp2, [Segs.limit+seg]
+	cache_addd( IM_CMP_REG(temp3, temp2) );						// cmp temp3, temp2
+	gen_im_jcc(fix, B_COND(DRC_CC_HI));						// bhi slow
+}
+
+/* Emit the fast path of a size byte access at the linear address in addr: a read into reg
+ * (zero extended like gen_mov_*_to_reg) or a write of reg. seg is the segment register to check
+ * the limit of, or DRC_IM_NOSEG. Returns the branch over the slow path that follows, to be
+ * filled with gen_im_fill after it, or nullptr when there is no fast path for these registers. */
+static uint8_t* gen_mem_inline(HostReg addr,HostReg reg,unsigned int size,bool write,unsigned int seg,bool rmw=false) {
+	if (!gen_im_regs_ok(addr,reg)) return nullptr;
+	DrcInlineMemFix fix;
+	if (seg==DRC_IM_NOSEG) {
+		gen_im_tlb_access(fix, addr, reg, size, write, rmw);
+		uint8_t* done = gen_im_b();						// b over the slow path
+		gen_im_fill_all(fix);
+		return done;
+	}
+	/* a flat segment that allows the access falls through to the TLB access; the others branch
+	 * to the limit check after it, which branches back. A page crossing goes to the slow path
+	 * (flat skipped the wrap past 4 GB). */
+	gen_im_ld(temp2, &Segs_fast[seg], 1);						// ldrb temp2, [Segs_fast+seg]
+	cache_addd( TST_IMM(temp2, 1u << (write ? SEGS_FAST_FLAT_WRITE_BIT : SEGS_FAST_FLAT_READ_BIT), 0) );	// tst temp2, #flat r/w
+	uint8_t* check = cache.pos;
+	cache_addd( B_COND(DRC_CC_EQ) );						// beq check
+	uint8_t* const access = cache.pos;
+	gen_im_tlb_access(fix, addr, reg, size, write, rmw);
+	uint8_t* done = gen_im_b();							// b over the slow path
+	gen_im_patch(check);
+	gen_im_seg_check(fix, addr, size, write, seg, temp2);
+	gen_im_b_to(access);								// b access
+	gen_im_fill_all(fix);
+	return done;
+}
+
+/* The segment limit check alone of a size byte operand (up to 108, the FPU's) at the linear
+ * address in addr through segment seg, for an expand-up Segs_fast segment whose type allows the
+ * access: returns the branch over the C check that follows (fill with gen_im_fill after it);
+ * the other cases fall into the C check. Uses temp1-temp3. */
+static uint8_t* gen_seg_limit_inline(HostReg addr,unsigned int size,bool write,unsigned int seg) {
+	DrcInlineMemFix fix;
+	gen_im_seg_check(fix, addr, size, write, seg);
+	uint8_t* done = gen_im_b();							// b over the C check
+	gen_im_fill_all(fix);
+	return done;
+}
+
+/* The segment limit check of a MOVS/LODS/STOS (dynrec_string_slow, info as there) for the common
+ * cases: no REP (one access at (E)SI/(E)DI), or REP with DF=0 (count accesses upwards). When every
+ * access is inside the limit of a Segs_fast segment, FC_RETOP=0 and a branch over the C call that
+ * follows (returned, to be filled with gen_im_fill after it); else the C call decides.
+ * Uses temp1-temp3, a3, a4 and FC_RETOP. */
+static uint8_t* gen_string_limit_inline(uint32_t info) {
+	DrcInlineMemFix fix;
+	const bool big=(info & 0x100u)!=0;
+	const bool rep=(info & 0x80u)!=0;
+	const unsigned int size=(info >> 4u) & 7u;
+	const unsigned int shift=(size==4) ? 2u : (size==2 ? 1u : 0u);
+	const HostReg count=HOST_a3, last=HOST_a4;
+	uint8_t* zero_count=nullptr;
+
+	if (rep) {
+		gen_im_ld(count, &cpu.direction, 4);					// ldr a3, [cpu.direction]
+		cache_addd( CMP_IMM(count, 0, 0) );					// cmp a3, #0
+		gen_im_jcc(fix, B_COND(DRC_CC_LE));					// ble C: DF=1
+		gen_im_ld(count, &reg_ecx, big ? 4 : 2);				// ldr / ldrh a3, [ecx]
+		cache_addd( CMP_IMM(count, 0, 0) );					// cmp a3, #0
+		zero_count = cache.pos;
+		cache_addd( B_COND(DRC_CC_EQ) );					// beq ok: nothing is accessed
+		if (shift) {
+			cache_addd( 0xe1b00020u + (temp3 << 12) + count + ((32u-shift) << 7) );	// movs temp3, a3, lsr #(32-shift)
+			gen_im_jcc(fix, B_COND(DRC_CC_NE));				// bne C: more than 4 GB
+		}
+	}
+	for (unsigned int pass=0;pass<2;pass++) {
+		unsigned int seg;
+		const void* index_reg;
+		unsigned int need_bit;
+		if (pass==0) {
+			if ((info & 7u)==7u) continue;
+			seg=info & 7u; index_reg=&reg_esi; need_bit=0;
+		} else {
+			if (!(info & 8u)) continue;
+			seg=es; index_reg=&reg_edi; need_bit=(info & 0x200u) ? 0 : 1;	// bit 9: ES only read
+		}
+		gen_im_ld(temp2, &Segs_fast[seg], 1);					// ldrb temp2, [Segs_fast+seg]
+		cache_addd( TST_IMM(temp2, 1u << need_bit, 0) );			// tst temp2, #need
+		gen_im_jcc(fix, B_COND(DRC_CC_EQ));					// beq C
+		gen_im_ld(last, index_reg, big ? 4 : 2);				// ldr / ldrh a4, [esi/edi]
+		if (rep) {
+			cache_addd( 0xe0900000u + (last << 12) + (last << 16) + count + (shift << 7) );	// adds a4, a4, a3, lsl #shift
+			gen_im_jcc(fix, B_COND(DRC_CC_CS));				// bcs C: past FFFFFFFFh
+			cache_addd( SUB_IMM(last, last, 1, 0) );			// sub a4, a4, #1: the last byte
+		} else if (size>1) {
+			cache_addd( IM_ADDS_IMM(last, last, size-1) );			// adds a4, a4, #(size-1)
+			gen_im_jcc(fix, B_COND(DRC_CC_CS));				// bcs C
+		}
+		if (!big) {
+			cache_addd( MOVW(temp2, 0xffff) );				// movw temp2, #0xffff
+			cache_addd( IM_CMP_REG(last, temp2) );				// cmp a4, temp2
+			gen_im_jcc(fix, B_COND(DRC_CC_HI));				// bhi C: wraps or crosses the 64 KB end
+		}
+		gen_im_ld(temp2, &Segs.limit[seg], 4);					// ldr temp2, [Segs.limit+seg]
+		cache_addd( IM_CMP_REG(last, temp2) );					// cmp a4, temp2
+		gen_im_jcc(fix, B_COND(DRC_CC_HI));					// bhi C
+	}
+	if (zero_count) gen_im_patch(zero_count);
+	cache_addd( MOV_IMM(FC_RETOP, 0, 0) );						// mov a1, #0
+	uint8_t* done = gen_im_b();							// b over the C call
+	gen_im_fill_all(fix);
+	return done;
+}
+
+/* Fast path of PUSH (size bytes of val) and POP (into FC_RETOP, zero extended) through SS:ESP,
+ * the work of dynrec_push_* / dynrec_pop_*: the new ESP from cpu.stack.mask/notmask at run
+ * time, the expand-up SS limit check, the TLB access, then ESP. A stack the fast compare cannot
+ * decide (expand-down, past the limit), a page crossing or a page without a direct pointer go
+ * to the slow path, the C call that follows. Returns the branch over it.
+ * Uses temp1-temp3, a3 (the new ESP), a4 (the offset) and lr (the linear address). */
+static uint8_t* gen_stack_inline(bool push,unsigned int size,HostReg val) {
+	DrcInlineMemFix fix;
+	const HostReg e=HOST_a3;							// the new ESP
+	const HostReg off=HOST_a4;							// the offset of the access
+	const HostReg lin=HOST_lr;
+
+	gen_im_ld(e, &reg_esp, 4);							// ldr a3, [reg_esp]
+	gen_im_ld(temp2, &cpu.stack.mask, 4);						// ldr temp2, [mask]
+	gen_im_ld(temp3, &cpu.stack.notmask, 4);					// ldr temp3, [notmask]
+	if (push) {
+		cache_addd( SUB_IMM(off, e, size, 0) );					// sub a4, a3, #size
+		cache_addd( AND_REG_LSL_IMM(off, off, temp2, 0) );			// and a4, a4, temp2: offset of the push
+		cache_addd( AND_REG_LSL_IMM(e, e, temp3, 0) );				// and a3, a3, temp3
+		cache_addd( ORR_REG_LSL_IMM(e, e, off, 0) );				// orr a3, a3, a4: the new ESP
+	} else {
+		cache_addd( ADD_IMM(lin, e, size, 0) );					// add lr, a3, #size
+		cache_addd( AND_REG_LSL_IMM(lin, lin, temp2, 0) );			// and lr, lr, temp2
+		cache_addd( AND_REG_LSL_IMM(off, e, temp2, 0) );			// and a4, a3, temp2: offset of the pop
+		cache_addd( AND_REG_LSL_IMM(e, e, temp3, 0) );				// and a3, a3, temp3
+		cache_addd( ORR_REG_LSL_IMM(e, e, lin, 0) );				// orr a3, a3, lr: the new ESP
+	}
+	/* a flat SS that allows the access: the offset is the linear address, and a page crossing
+	 * (a wrap past 4 GB is one) goes to the slow path; others branch to the check after the fast
+	 * path, which branches back */
+	gen_im_ld(temp3, &Segs_fast[ss], 1);						// ldrb temp3, [Segs_fast+ss]
+	cache_addd( TST_IMM(temp3, 1u << (push ? SEGS_FAST_FLAT_WRITE_BIT : SEGS_FAST_FLAT_READ_BIT), 0) );	// tst temp3, #flat r/w
+	uint8_t* check = cache.pos;
+	cache_addd( B_COND(DRC_CC_EQ) );						// beq check
+	cache_addd( MOV_REG_LSL_IMM(lin, off, 0) );					// mov lr, a4: linear
+	uint8_t* const access = cache.pos;
+	gen_im_tlb_access(fix, lin, push ? val : (HostReg)FC_RETOP, size, push);
+	gen_im_st(e, &reg_esp, 4);							// str a3, [reg_esp]
+	uint8_t* done = gen_im_b();							// b over the slow path
+
+	gen_im_patch(check);
+	cache_addd( TST_IMM(temp3, 3, 0) );						// tst temp3, #3: expand-up
+	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow
+	cache_addd( IM_ADDS_IMM(lin, off, size-1) );					// adds lr, a4, #(size-1)
+	gen_im_jcc(fix, B_COND(DRC_CC_CS));						// bcs slow
+	gen_im_ld(temp2, &Segs.limit[ss], 4);						// ldr temp2, [Segs.limit+ss]
+	cache_addd( IM_CMP_REG(lin, temp2) );						// cmp lr, temp2
+	gen_im_jcc(fix, B_COND(DRC_CC_HI));						// bhi slow
+	gen_im_ld(temp2, &Segs.phys[ss], 4);						// ldr temp2, [Segs.phys+ss]
+	cache_addd( ADD_REG_LSL_IMM(lin, off, temp2, 0) );				// add lr, a4, temp2: linear
+	gen_im_b_to(access);								// b access
+	gen_im_fill_all(fix);
+	return done;
+}
 #endif
