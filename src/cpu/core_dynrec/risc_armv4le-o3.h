@@ -2051,4 +2051,31 @@ static void gen_link_patch(CacheBlockDynRec * from,Bitu index) {
 	__builtin___clear_cache((char*)xsite,(char*)(xsite+4));
 #endif
 }
+
+
+/* The checks around each x87 instruction (dyn_fpu_pre_instruction, dyn_fpu_post_instruction)
+ * test the state inline and only call C when it has something to do (decoder.h). */
+#define DRC_INLINE_FPU_CHECKS
+static_assert(FPUStatusWord::exceptionMask==0x3f,"gen_fpu_no_unmasked_exception: tst #0x3f");
+static_assert((CR0_FPUEMULATION|CR0_TASKSWITCH)==0xc,"gen_fpu_no_coprocessor_exception: tst #0xc");
+
+// no unmasked exception pending ((sw & ~cw & 3Fh) == 0): a beq to fill with gen_im_fill
+static uint8_t* gen_fpu_no_unmasked_exception(void) {
+	gen_im_ld(temp2, &fpu.cw.reg, 2);					// ldrh temp2, [fpu.cw]
+	gen_im_ld(temp3, &fpu.sw.reg, 2);					// ldrh temp3, [fpu.sw]
+	cache_addd( BIC_REG_LSL_IMM(temp2, temp3, temp2, 0) );			// bic temp2, temp3, temp2
+	cache_addd( TST_IMM(temp2, 0x3f, 0) );					// tst temp2, #0x3f
+	uint8_t* pos=cache.pos;
+	cache_addd( B_COND(DRC_CC_EQ) );					// beq over the call
+	return pos;
+}
+
+// CR0.EM and CR0.TS clear: a beq to fill with gen_im_fill
+static uint8_t* gen_fpu_no_coprocessor_exception(void) {
+	gen_im_ld(temp2, &cpu.cr0, 4);						// ldr temp2, [cpu.cr0]
+	cache_addd( TST_IMM(temp2, 0xc, 0) );					// tst temp2, #0xc
+	uint8_t* pos=cache.pos;
+	cache_addd( B_COND(DRC_CC_EQ) );					// beq over the call
+	return pos;
+}
 #endif
