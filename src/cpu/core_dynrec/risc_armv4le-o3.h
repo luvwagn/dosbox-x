@@ -1441,7 +1441,7 @@ static bool gen_im_regs_ok(HostReg a, HostReg b) {
  * a read into reg (zero extended) or a write of reg; branches to the slow path go into fix (a
  * page crossing into crossfix when given). rmw (reads only): the page must also have a direct
  * write pointer, so the write that follows cannot fault. Uses temp1 and temp2. */
-static void gen_im_tlb_access(DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsigned int size,bool write,bool rmw=false,DrcInlineMemFix* crossfix=nullptr) {
+static void gen_im_tlb_access(DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsigned int size,bool write,bool rmw=false,DrcInlineMemFix* crossfix=nullptr,uint8_t** cold=nullptr) {
 	if (size>1) {
 		// crosses a page when (addr & 0xfff) + size - 1 carries out of 12 bits
 		cache_addd( MOV_REG_LSL_IMM(temp1, addr, 20) );				// mov temp1, addr, lsl #20
@@ -1457,7 +1457,10 @@ static void gen_im_tlb_access(DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsi
 	}
 	cache_addd( LDR_REG_LSL_IMM(temp1, write ? temp2 : DRC_TLB_READ, temp1, 2) );	// ldr temp1, [table, temp1, lsl #2]
 	cache_addd( CMP_IMM(temp1, 0, 0) );						// cmp temp1, #0
-	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow: no direct pointer
+	if (write && cold) {
+		*cold = cache.pos;
+		cache_addd( B_COND(DRC_CC_EQ) );					// beq cold: no direct pointer
+	} else gen_im_jcc(fix, B_COND(DRC_CC_EQ));					// beq slow: no direct pointer
 	if (write) {
 		if (size==1) cache_addd( IM_STRB_REG(reg, temp1, addr) );		// strb/strh/str reg, [temp1, addr]
 		else if (size==2) cache_addd( IM_STRH_REG(reg, temp1, addr) );
@@ -1467,6 +1470,32 @@ static void gen_im_tlb_access(DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsi
 		else if (size==2) cache_addd( IM_LDRH_REG(reg, temp1, addr) );
 		else cache_addd( IM_LDR_REG(reg, temp1, addr) );
 	}
+}
+
+/* The write to a page without a direct pointer that gen_im_tlb_access branched to (cold), away
+ * from the fast path: when the page's write handler is not a dynrec code page and has a
+ * direct_write function (PageHandler), that is called (a C call: only where the slow path's
+ * call could be instead, the caller-saved registers are not kept), then on to done, the branch
+ * over the slow path. Else to the slow path. Uses temp1-temp3 and lr. */
+static void gen_im_cold_write(uint8_t* cold,const uint8_t* done,DrcInlineMemFix& fix,HostReg addr,HostReg reg,unsigned int size) {
+	drc_codepage_layout_init();
+	gen_im_patch(cold);
+	cache_addd( MOV_REG_LSR_IMM(temp1, addr, 12) );					// mov temp1, addr, lsr #12: the page
+	cache_addd( ADD_IMM(temp2, DRC_TLB_READ, 3, 10) );				// add temp2, r9, #0xC00000: the write handlers
+	cache_addd( LDR_REG_LSL_IMM(temp2, temp2, temp1, 2) );				// ldr temp2, [temp2, temp1, lsl #2]: the handler
+	cache_addd( LDR_IMM(HOST_lr, temp2, 0) );					// ldr lr, [temp2]: its vtable
+	gen_mov_dword_to_reg_imm(temp1, (uint32_t)drc_codepage_layout.vptr);		// the CodePageHandlerDynRec vtable
+	cache_addd( IM_CMP_REG(HOST_lr, temp1) );					// cmp lr, temp1
+	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow: a code page
+	const unsigned int i = (size==1) ? 0u : (size==2 ? 1u : 2u);
+	cache_addd( LDR_IMM(temp3, temp2, (uint32_t)drc_codepage_layout.direct_write + 4u*i) );	// ldr temp3, [temp2, #direct_write[i]]
+	cache_addd( CMP_IMM(temp3, 0, 0) );						// cmp temp3, #0
+	gen_im_jcc(fix, B_COND(DRC_CC_EQ));						// beq slow: none
+	gen_mov_regs(temp1, reg);							// mov temp1, reg
+	gen_mov_regs(FC_OP1, addr);							// mov a1, addr
+	gen_mov_regs(FC_OP2, temp1);							// mov a2, temp1
+	cache_addd( BLX_REG(temp3) );							// blx temp3
+	gen_im_b_to(done);								// b done
 }
 
 // the segment check part: the offset of the size byte access at the linear address in addr
@@ -1497,9 +1526,11 @@ static void gen_im_seg_check(DrcInlineMemFix& fix,HostReg addr,unsigned int size
 static uint8_t* gen_mem_inline(HostReg addr,HostReg reg,unsigned int size,bool write,unsigned int seg,bool rmw=false) {
 	if (!gen_im_regs_ok(addr,reg)) return nullptr;
 	DrcInlineMemFix fix;
+	uint8_t* cold=nullptr;
 	if (seg==DRC_IM_NOSEG) {
-		gen_im_tlb_access(fix, addr, reg, size, write, rmw);
+		gen_im_tlb_access(fix, addr, reg, size, write, rmw, nullptr, write ? &cold : nullptr);
 		uint8_t* done = gen_im_b();						// b over the slow path
+		if (cold) gen_im_cold_write(cold, done, fix, addr, reg, size);
 		gen_im_fill_all(fix);
 		return done;
 	}
@@ -1511,11 +1542,12 @@ static uint8_t* gen_mem_inline(HostReg addr,HostReg reg,unsigned int size,bool w
 	uint8_t* check = cache.pos;
 	cache_addd( B_COND(DRC_CC_EQ) );						// beq check
 	uint8_t* const access = cache.pos;
-	gen_im_tlb_access(fix, addr, reg, size, write, rmw);
+	gen_im_tlb_access(fix, addr, reg, size, write, rmw, nullptr, write ? &cold : nullptr);
 	uint8_t* done = gen_im_b();							// b over the slow path
 	gen_im_patch(check);
 	gen_im_seg_check(fix, addr, size, write, seg, temp2);
 	gen_im_b_to(access);								// b access
+	if (cold) gen_im_cold_write(cold, done, fix, addr, reg, size);
 	gen_im_fill_all(fix);
 	return done;
 }
