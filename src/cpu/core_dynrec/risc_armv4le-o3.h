@@ -684,6 +684,11 @@ static void INLINE gen_mov_direct_ptr(void* dest,DRC_PTR_SIZE_IM imm) {
 	gen_mov_direct_dword(dest,(uint32_t)imm);
 }
 
+// the same; FC_RETOP and the function parameter registers keep their values
+static void INLINE gen_mov_direct_ptr_keep(void* dest,DRC_PTR_SIZE_IM imm) {
+	gen_mov_direct_ptr(dest,imm);
+}
+
 // add a 32bit (dword==true) or 16bit (dword==false) constant value to a memory value
 static void gen_add_direct_word(void* dest,uint32_t imm,bool dword) {
 	if (!dword) imm &= 0xffff;
@@ -903,6 +908,18 @@ static uint32_t gen_create_branch_long_leqzero(HostReg reg) {
 	cache_addd( CMP_IMM(reg, 0, 0) );      // cmp reg, #0
 	cache_addd( BLE_FWD(0) );      // ble j
 	return ((uint32_t)cache.pos-4);
+}
+
+// this backend supports translating code that can be restarted after a guest
+// page fault raised inside a helper (see dyn_pf_safe_call in decoder_basic.h)
+#define DRC_PAGING_SAFE
+
+// conditional jump if the byte at flag is nonzero; does not touch FC_RETOP,
+// so it can follow a helper call whose return value is still needed
+// the destination is set by gen_fill_branch_long() later
+static uint32_t gen_create_branch_long_on_byte_nonzero(void* flag) {
+	gen_mov_byte_to_reg_low(temp2, flag);
+	return gen_create_branch_long_nonzero(temp2, false);
 }
 
 // calculate long relative offset and fill it into the location pointed to by data
