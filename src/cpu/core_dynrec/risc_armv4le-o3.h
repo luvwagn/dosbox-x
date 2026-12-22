@@ -1955,6 +1955,16 @@ static void * const drc_dispatch_free = (void*)(uintptr_t)1;
 static INLINE void gen_dispatch_note(uint32_t lin,CacheBlockDynRec * block) {
 	const uint32_t idx = (lin ^ (lin >> 11u)) & (DRC_DISPATCH_SIZE - 1u);
 	DrcDispatchEntry &e = drc_dispatch[idx];
+	/* A block is in one entry at most, the one gen_dispatch_forget drops: a page mapped at
+	 * several linear addresses (a shared library in two processes) gets its blocks noted under
+	 * each, and an entry left behind would name the block after it is cleared. */
+	if (block->dispatch_slot && block->dispatch_slot != idx + 1u) {
+		DrcDispatchEntry &old = drc_dispatch[block->dispatch_slot - 1u];
+		if (old.block == block) {
+			old.handler = drc_dispatch_free;
+			old.block = nullptr;
+		}
+	}
 	e.lin = lin;
 	e.handler = block->page.handler;
 	e.xstart = block->cache.xstart;
