@@ -793,47 +793,6 @@ public:
 	}
 	bool writed_checked(PhysPt addr,uint32_t val) override {
 		VGAMEM_USEC_write_delay(); do_write<uint32_t>(addr,val); return false;
-	/* The recompiling cores write through the *_checked functions. The base
-	 * class forwards them to the functions above with a second virtual call;
-	 * for a 256-colour unchained mode game that draws straight to video
-	 * memory that is one call per pixel, so do the work here. */
-	/* one byte at planar address a, as writeHandler8 does it */
-	static INLINE void fast_write8(const VGA_UnchainedFastState &f,const PhysPt a,uint32_t val) {
-		/* everything is read before anything is written: the stores could
-		 * otherwise alias the state and make the compiler read it again */
-		uint32_t * const p = f.linear + a;
-		const uint32_t keep = f.not_map_mask, mask = f.map_mask;
-		const bool visible = (a-f.draw_base) < f.draw_size;
-		bool * const must_complete = f.must_complete_frame;
-		val |= val << 8u;
-		val |= val << 16u;	/* ExpandTable[val] */
-		*p = (*p & keep) + (val & mask);
-		if (visible) *must_complete = true;
-	}
-	static INLINE PhysPt fast_map(const VGA_UnchainedFastState &f,const PhysPt addr) {
-		return ((PAGING_GetPhysicalAddress(addr)&f.page_mask)+f.bank)&f.mem_mask;
-	}
-	bool writeb_checked(PhysPt addr, uint8_t val) override {
-		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
-		const VGA_UnchainedFastState &f = vga_ufast;
-		fast_write8(f,fast_map(f,addr),val);
-		return false;
-	}
-	bool writew_checked(PhysPt addr,uint16_t val) override {
-		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
-		const VGA_UnchainedFastState &f = vga_ufast;
-		fast_write8(f,fast_map(f,addr),val & 0xffu);
-		fast_write8(f,fast_map(f,addr+1u),val >> 8u);
-		return false;
-	}
-	bool writed_checked(PhysPt addr,uint32_t val) override {
-		if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_USEC_write_delay();
-		const VGA_UnchainedFastState &f = vga_ufast;
-		fast_write8(f,fast_map(f,addr),val & 0xffu);
-		fast_write8(f,fast_map(f,addr+1u),(val >> 8u) & 0xffu);
-		fast_write8(f,fast_map(f,addr+2u),(val >> 16u) & 0xffu);
-		fast_write8(f,fast_map(f,addr+3u),val >> 24u);
-		return false;
 	}
 };
 

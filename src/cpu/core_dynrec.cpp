@@ -53,7 +53,11 @@ extern bool enable_fpu;
 #define CACHE_MAXSIZE	(4096*3)
 /* Windows 98 needs far more than 8 MB for its code (TODO.md, "Code cache"). Not on 32-bit hosts,
  * where address space is short and the ARM branches reach 32 MB. */
-#if defined(__LP64__) || defined(_WIN64)
+#if defined(C_AAR) /* an AAR code region is 8 MB at most, and the cache asks for CACHE_MAXSIZE more */
+# define CACHE_TOTAL	(1024*1024*7)
+# define CACHE_PAGES	(512)
+# define CACHE_BLOCKS	(128*1024)
+#elif defined(__LP64__) || defined(_WIN64)
 # define CACHE_TOTAL	(1024*1024*32)
 # define CACHE_PAGES	(2048)
 # define CACHE_BLOCKS	(512*1024)

@@ -787,12 +787,6 @@ void DOSBOX_SetNormalLoop() {
 volatile int runmachine_recursion = 0;
 #endif
 
-#if (C_DYNREC)
-struct DrcFaultState { void *jmp; bool in_thunk; };	/* core_dynrec.cpp */
-DrcFaultState DRC_FaultSuspend(void);
-void DRC_FaultResume(DrcFaultState was);
-#endif
-
 void DOSBOX_RunMachine(void){
     Bitu ret;
 #if defined(C_DEBUG) && defined(C_DOSBOX_AGENT)
@@ -807,18 +801,9 @@ void DOSBOX_RunMachine(void){
         LOG_MSG("RunMachine recursion");
 #endif
 
-#if (C_DYNREC)
-    /* a page fault in this nested loop is not one of the recompiler's generated code */
-    const DrcFaultState drc_fault_was = DRC_FaultSuspend();
-#endif
-
     do {
         ret=(*loop)();
     } while (!ret);
-
-#if (C_DYNREC)
-    DRC_FaultResume(drc_fault_was);
-#endif
 
 #ifdef DEBUG_RECURSION
     if (--runmachine_recursion < 0)
