@@ -3368,32 +3368,6 @@ void DOSBOX_SetupConfigSections(void) {
     /* I would like "auto" as the default so FPU emulation is enabled for 486 or higher, disabled for 386 and lower.
      * However it is better to always emulate the FPU (default "true") like DOSBox SVN to remain compatible with
      * existing dosbox.conf files. */
-    Pbool = secprop->Add_bool("dynrec known flags branch",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a conditional jump that directly follows a compare, test or\n"
-                    "other arithmetic instruction tests that instruction's operands with the host's own compare\n"
-                    "instead of calling a flag function. Turn off to rule it out when a program misbehaves.");
-    Pbool = secprop->Add_bool("dynrec inline flags",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("Dynamic recompiler (ARM hosts): 32-bit ADD, SUB, CMP, AND, OR, XOR and TEST store their lazy\n"
-                    "flags inline instead of calling a function, and a conditional jump that follows branches on\n"
-                    "the host's flags. Turn off to rule it out when a program misbehaves.");
-    Pbool = secprop->Add_bool("dynrec return cache",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("Dynamic recompiler (ARMv7 hosts): a near RET finds the block to continue with in a small table\n"
-                    "and jumps to it, instead of returning to the dispatcher. Turn off to rule it out when a program misbehaves.");
-    Pbool = secprop->Add_bool("paging keep ring switch entries",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("Paging: the page mappings that a switch to user mode takes away are kept and put back on the\n"
-                    "switch back to supervisor mode, instead of being worked out again from the page handlers on\n"
-                    "every ring switch. Turn off to rule it out when a protected-mode operating system misbehaves.");
-    Pbool = secprop->Add_bool("dynrec nonrecursive page fault",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("Dynamic recompiler (dynamic_rec, ARM hosts): a page fault in a function called from generated code\n"
-                    "(string instructions, PUSHA, FPU operands, far calls ...) is raised for the instruction, which is\n"
-                    "executed again afterwards, instead of running the guest's handler in a nested loop. Operating\n"
-                    "systems whose handler does not return to the instruction need this.");
-#ifdef C_AAR
-    Pbool = secprop->Add_bool("fpu fast path",Property::Changeable::OnlyAtStart,true);
-    Pbool->Set_help("AAR: do x87 arithmetic, loads, stores and compares on ordinary numbers directly in\n"
-                    "double precision when all FPU exceptions are masked. Much faster on ARM; the\n"
-                    "precision (inexact) flag is then not updated. Other cases use the exact code.");
-#endif
     Pstring = secprop->Add_string("fpu",Property::Changeable::Always,"true");
     Pstring->Set_help("Enable FPU emulation");
     Pstring->Set_values(fpu_settings);

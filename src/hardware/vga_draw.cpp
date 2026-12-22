@@ -7201,7 +7201,6 @@ static void VGA_VerticalTimer(Bitu /*val*/) {
 		// TODO
 	}
 
-	VGA_UnchainedFast_Update();
 
 #if 0//DEBUG
 	if (vga.draw.draw_base_size != 0) {

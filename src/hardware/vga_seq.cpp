@@ -177,7 +177,6 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu iolen) {
 		seq(map_mask)=val & 15;
 		vga.config.full_map_mask=FillTable[val & 15];
 		vga.config.full_not_map_mask=~vga.config.full_map_mask;
-		VGA_UnchainedFast_Update();
 		cmplx |= VGA_ComplexityCheck_MAP_MASK();
 		if (cmplx != 0) VGA_SetupHandlers();
 		/*

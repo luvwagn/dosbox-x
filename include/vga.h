@@ -758,7 +758,6 @@ void Mono_CGA_Palette(void);
 void VGA_SetMode(VGAModes mode);
 void VGA_DetermineMode(void);
 void VGA_SetupHandlers(void);
-void VGA_UnchainedFast_Update(void);	/* after a change to what the unchained fast write handler uses */
 void VGA_StartResize(Bitu delay=50);
 void VGA_SetupDrawing(Bitu val);
 /* the guest wrote a start address register (CRTC 0Ch/0Dh or an SVGA extension of it) */
