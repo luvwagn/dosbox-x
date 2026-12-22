@@ -1652,4 +1652,252 @@ static uint8_t* gen_stack_inline(bool push,unsigned int size,HostReg val) {
 	gen_im_fill_all(fix);
 	return done;
 }
+
+
+/* Inline condition for Jcc and LOOPE/LOOPNE (cc is the x86 condition code, BR_* order) when
+ * lflags.type is ftype, the type of the block's last flag-setting instruction: the operation
+ * is redone on the host from the lazy flag operands and FC_RETOP gets the result.
+ * Any other type at run time goes to the slow path, the C getter call that follows.
+ * Byte and word operations run in the top bits of a register (operands shifted left by 24 or
+ * 16), so N, Z, C and V are those of the narrow operation. The host carry after a subtraction
+ * is the inverse of x86's CF, so the condition mapping depends on the operation.
+ * (As the ARMv8 backend's, see risc_armv8le.h.) Uses temp1-temp3 and lr. */
+#define DRC_INLINE_CONDITIONS
+
+#define IM_ALU_S(op, rd, rn, rm) (0xe0100000u + ((uint32_t)(op) << 21) + ((rd) << 12) + ((rn) << 16) + (rm))	// <op>s rd, rn, rm
+#define IM_OP_SUB 2u
+#define IM_OP_ADD 4u
+#define IM_OP_ADC 5u
+#define IM_OP_SBC 6u
+#define IM_RSBS_IMM0(rd, rn) (0xe2700000u + ((rd) << 12) + ((rn) << 16))		// rsbs rd, rn, #0
+#define IM_MOVCC_IMM(cond, rd, imm) (0x03a00000u + ((uint32_t)(cond) << 28) + ((rd) << 12) + (imm))	// mov<cond> rd, #imm
+#define IM_EOR_LSR(rd, rn, rm, sh) (0xe0200020u + ((rd) << 12) + ((rn) << 16) + (rm) + ((sh) << 7))	// eor rd, rn, rm, lsr #sh
+
+enum DrcFlagKind { DRC_FK_ADD, DRC_FK_ADC, DRC_FK_SUB, DRC_FK_SBB, DRC_FK_LOGIC, DRC_FK_INC, DRC_FK_DEC, DRC_FK_NEG, DRC_FK_SHIFT };
+
+// the kind and size (0 byte, 1 word, 2 dword) of a lazy flags type; false for others
+static bool gen_flag_kind(Bitu ftype,DrcFlagKind& kind,Bitu& size) {
+	if (ftype>=t_ADDb && ftype<=t_ADDd) { kind=DRC_FK_ADD; size=ftype-t_ADDb; }
+	else if (ftype>=t_ADCb && ftype<=t_ADCd) { kind=DRC_FK_ADC; size=ftype-t_ADCb; }
+	else if (ftype>=t_SUBb && ftype<=t_SUBd) { kind=DRC_FK_SUB; size=ftype-t_SUBb; }
+	else if (ftype>=t_SBBb && ftype<=t_SBBd) { kind=DRC_FK_SBB; size=ftype-t_SBBb; }
+	else if (ftype>=t_CMPb && ftype<=t_CMPd) { kind=DRC_FK_SUB; size=ftype-t_CMPb; }
+	else if (ftype>=t_ORb && ftype<=t_ORd) { kind=DRC_FK_LOGIC; size=ftype-t_ORb; }
+	else if (ftype>=t_ANDb && ftype<=t_ANDd) { kind=DRC_FK_LOGIC; size=ftype-t_ANDb; }
+	else if (ftype>=t_XORb && ftype<=t_XORd) { kind=DRC_FK_LOGIC; size=ftype-t_XORb; }
+	else if (ftype>=t_TESTb && ftype<=t_TESTd) { kind=DRC_FK_LOGIC; size=ftype-t_TESTb; }
+	else if (ftype>=t_INCb && ftype<=t_INCd) { kind=DRC_FK_INC; size=ftype-t_INCb; }
+	else if (ftype>=t_DECb && ftype<=t_DECd) { kind=DRC_FK_DEC; size=ftype-t_DECb; }
+	else if (ftype>=t_NEGb && ftype<=t_NEGd) { kind=DRC_FK_NEG; size=ftype-t_NEGb; }
+	else if (ftype>=t_SHLb && ftype<=t_SHLd) { kind=DRC_FK_SHIFT; size=ftype-t_SHLb; }
+	else if (ftype>=t_SHRb && ftype<=t_SHRd) { kind=DRC_FK_SHIFT; size=ftype-t_SHRb; }
+	else if (ftype>=t_SARb && ftype<=t_SARd) { kind=DRC_FK_SHIFT; size=ftype-t_SARb; }
+	else return false;
+	return size<=2;
+}
+
+// whether condition cc can be had inline after an operation of this kind and size
+static bool gen_flag_cc_ok(DrcFlagKind kind,Bitu size,unsigned int cc) {
+	const bool cf_cond=(cc==2 || cc==3 || cc==6 || cc==7);		// B, NB, BE, NBE
+	const bool of_cond=(cc==0 || cc==1 || cc>=12);			// O, NO, L, NL, LE, NLE
+	// the carry-in of ADC/SBB at the bit position of a narrow operation: dword only
+	if ((kind==DRC_FK_ADC || kind==DRC_FK_SBB) && size!=2) return false;
+	// INC/DEC keep CF; shifts: CF and OF only defined for a count of 1
+	if ((kind==DRC_FK_INC || kind==DRC_FK_DEC) && cf_cond) return false;
+	if (kind==DRC_FK_SHIFT && (cf_cond || of_cond)) return false;
+	return true;
+}
+
+// host C is x86's CF after these (the inverse after a subtraction)
+static bool gen_flag_add_sense(DrcFlagKind kind) {
+	return kind==DRC_FK_ADD || kind==DRC_FK_ADC || kind==DRC_FK_INC;
+}
+
+/* Redo the operation of the lazy flags on the host: NZCV as x86's flags, the result in temp3,
+ * both in the top bits for byte and word (shift 24 or 16). Uses temp1-temp3 and lr. */
+static void gen_flags_redo(DrcFlagKind kind,unsigned int shift) {
+	switch (kind) {
+	case DRC_FK_ADD: case DRC_FK_ADC: case DRC_FK_SUB: case DRC_FK_SBB:
+		gen_im_ld(temp2, &lflags.var2, 4);
+		gen_im_ld(temp3, &lflags.var1, 4);
+		if (shift) {
+			cache_addd( MOV_REG_LSL_IMM(temp3, temp3, shift) );	// mov temp3, temp3, lsl #shift
+			cache_addd( MOV_REG_LSL_IMM(temp2, temp2, shift) );	// mov temp2, temp2, lsl #shift
+		}
+		if (kind==DRC_FK_ADC || kind==DRC_FK_SBB) {
+			gen_im_ld(HOST_lr, &lflags.oldcf, 1);			// ldrb lr, [oldcf] (0 or 1)
+			if (kind==DRC_FK_ADC) cache_addd( CMP_IMM(HOST_lr, 1, 0) );	// cmp lr, #1: C = oldcf
+			else cache_addd( IM_RSBS_IMM0(HOST_lr, HOST_lr) );	// rsbs lr, lr, #0: C = !oldcf
+		}
+		if (kind==DRC_FK_ADD) cache_addd( IM_ALU_S(IM_OP_ADD, temp3, temp3, temp2) );
+		else if (kind==DRC_FK_ADC) cache_addd( IM_ALU_S(IM_OP_ADC, temp3, temp3, temp2) );
+		else if (kind==DRC_FK_SUB) cache_addd( IM_ALU_S(IM_OP_SUB, temp3, temp3, temp2) );
+		else cache_addd( IM_ALU_S(IM_OP_SBC, temp3, temp3, temp2) );
+		break;
+	case DRC_FK_LOGIC: case DRC_FK_SHIFT:
+		gen_im_ld(temp3, &lflags.res, 4);
+		if (shift) cache_addd( MOV_REG_LSL_IMM(temp3, temp3, shift) );
+		cache_addd( CMP_IMM(temp3, 0, 0) );				// cmp temp3, #0: N, Z; C=1 (no borrow), V=0
+		break;
+	case DRC_FK_NEG:
+		gen_im_ld(temp3, &lflags.var1, 4);
+		if (shift) cache_addd( MOV_REG_LSL_IMM(temp3, temp3, shift) );
+		cache_addd( IM_RSBS_IMM0(temp3, temp3) );			// rsbs temp3, temp3, #0
+		break;
+	case DRC_FK_INC: case DRC_FK_DEC:
+		gen_im_ld(temp3, &lflags.var1, 4);
+		if (shift) cache_addd( MOV_REG_LSL_IMM(temp3, temp3, shift) );
+		// 1 at the bit position of the operation: 1 << shift is an ARM immediate (rotate by 32-shift)
+		if (kind==DRC_FK_INC) cache_addd( IM_ADDS_IMM(temp3, temp3, 1) + (((32u-shift) & 31u) << 7) );
+		else cache_addd( IM_SUBS_IMM(temp3, temp3, 1) + (((32u-shift) & 31u) << 7) );
+		break;
+	}
+}
+
+// the host condition for x86 condition cc, or -1 for the ones that need more (P, NP; BE and NBE
+// with the host carry as CF)
+static int gen_x86cc_to_host(unsigned int cc,bool add_sense) {
+	static const int8_t sub_map[16]={
+		DRC_CC_VS, DRC_CC_VC, DRC_CC_CC, DRC_CC_CS, DRC_CC_EQ, DRC_CC_NE, DRC_CC_LS, DRC_CC_HI,
+		DRC_CC_MI, DRC_CC_PL, -1, -1, DRC_CC_LT, DRC_CC_GE, DRC_CC_LE, DRC_CC_GT };
+	cc&=15;
+	if (add_sense) {
+		if (cc==2) return DRC_CC_CS;
+		if (cc==3) return DRC_CC_CC;
+		if (cc==6 || cc==7) return -1;
+	}
+	return sub_map[cc];
+}
+
+// reg = 1 if the host condition holds, else 0 (the flags stay)
+static void gen_cset(HostReg reg,unsigned int cond) {
+	cache_addd( IM_MOVCC_IMM(cond, reg, 1) );				// mov<cond> reg, #1
+	cache_addd( IM_MOVCC_IMM(cond ^ 1u, reg, 0) );				// mov<!cond> reg, #0
+}
+
+// FC_RETOP = x86 condition cc (0/1) from the host flags and result of gen_flags_redo
+static void gen_cset_x86cc(unsigned int cc,bool add_sense,unsigned int shift) {
+	const int c=gen_x86cc_to_host(cc,add_sense);
+	if (c>=0) {
+		gen_cset(FC_RETOP, (unsigned int)c);
+	} else if (cc==10 || cc==11) {						// P, NP: parity of the low result byte
+		if (shift) cache_addd( MOV_REG_LSR_IMM(HOST_lr, temp3, shift) );	// mov lr, temp3, lsr #shift
+		else cache_addd( MOV_REG_LSL_IMM(HOST_lr, temp3, 0) );		// mov lr, temp3 (lsr #0 would be lsr #32)
+		cache_addd( IM_EOR_LSR(HOST_lr, HOST_lr, HOST_lr, 4) );		// eor lr, lr, lr, lsr #4
+		cache_addd( IM_EOR_LSR(HOST_lr, HOST_lr, HOST_lr, 2) );		// eor lr, lr, lr, lsr #2
+		cache_addd( IM_EOR_LSR(HOST_lr, HOST_lr, HOST_lr, 1) );		// eor lr, lr, lr, lsr #1
+		cache_addd( TST_IMM(HOST_lr, 1, 0) );				// tst lr, #1: odd number of bits set
+		gen_cset(FC_RETOP, cc==10 ? DRC_CC_EQ : DRC_CC_NE);		// PF=1 for an even number
+	} else if (cc==6) {							// BE, host carry as CF
+		cache_addd( IM_MOVCC_IMM(DRC_CC_AL, FC_RETOP, 0) );		// mov a1, #0
+		cache_addd( IM_MOVCC_IMM(DRC_CC_EQ, FC_RETOP, 1) );		// moveq a1, #1: ZF
+		cache_addd( IM_MOVCC_IMM(DRC_CC_CS, FC_RETOP, 1) );		// movcs a1, #1: or CF
+	} else {								// NBE, host carry as CF
+		cache_addd( IM_MOVCC_IMM(DRC_CC_AL, FC_RETOP, 1) );		// mov a1, #1
+		cache_addd( IM_MOVCC_IMM(DRC_CC_EQ, FC_RETOP, 0) );		// moveq a1, #0: !ZF
+		cache_addd( IM_MOVCC_IMM(DRC_CC_CS, FC_RETOP, 0) );		// movcs a1, #0: and !CF
+	}
+}
+
+static uint8_t* gen_branchflag_inline(unsigned int cc,Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size) || ftype>255) return nullptr;
+	if (!gen_flag_cc_ok(kind,size,cc)) return nullptr;
+	const unsigned int shift=(size==0) ? 24 : (size==1 ? 16 : 0);	// the operation in the top bits
+
+	DrcInlineMemFix fix;
+	gen_im_ld(temp1, &lflags.type, 4);					// ldr temp1, [lflags.type]
+	cache_addd( CMP_IMM(temp1, ftype, 0) );					// cmp temp1, #ftype
+	gen_im_jcc(fix, B_COND(DRC_CC_NE));					// bne slow
+	gen_flags_redo(kind,shift);
+	gen_cset_x86cc(cc,gen_flag_add_sense(kind),shift);
+
+	uint8_t* done = gen_im_b();						// b over the slow path
+	gen_im_fill_all(fix);
+	return done;
+}
+
+
+/* ADD/SUB/CMP/AND/OR/XOR/TEST on dwords whose flags the next instruction (a Jcc) reads: the
+ * lazy flags are set in the generated code instead of the dynrec_*_dword helper call, the same
+ * stores (var1, var2, res, type). Operands in FC_OP1/FC_OP2, result in FC_RETOP. The flags
+ * optimization never rewrites this code: it is not queued with a position (dyn_queue_ftype). */
+#define DRC_INLINE_LAZYFLAGS
+static_assert(sizeof(lflags.type)==4,"gen_lazyflags_dword: lflags.type");
+
+static void gen_lazyflags_dword(Bitu ftype) {
+	gen_im_st(FC_OP1, &lflags.var1, 4);					// str a1, [var1]
+	gen_im_st(FC_OP2, &lflags.var2, 4);					// str a2, [var2]
+	switch (ftype) {
+		case t_ADDd: cache_addd( ADD_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_SUBd: case t_CMPd: cache_addd( SUB_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_ANDd: case t_TESTd: cache_addd( AND_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_ORd: cache_addd( ORR_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_XORd: cache_addd( EOR_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		default: E_Exit("gen_lazyflags_dword: type %d",(int)ftype);
+	}
+	gen_im_st(FC_RETOP, &lflags.res, 4);					// str a1, [res]
+	gen_mov_dword_to_reg_imm(HOST_lr, (uint32_t)ftype);
+	gen_im_st(HOST_lr, &lflags.type, 4);					// str lr, [type]
+}
+
+/* INC (inc) or DEC of the dword in FC_OP1 into FC_RETOP whose flags the next instruction (a Jcc)
+ * reads, done in the generated code instead of dynrec_inc_dword/dynrec_dec_dword: those keep CF by
+ * LoadCF, get_CF of the lazy flags before. prev is the type of the block's last flag-setting
+ * instruction; when lflags.type is that at run time, CF comes from redoing it on the host
+ * (gen_flags_redo), or stays in reg_flags (t_UNKNOWN, INC, DEC). Any other type goes to the slow
+ * path, the helper call that follows. Returns the branch over it, or nullptr when there is no
+ * inline form for prev. Uses temp1-temp3 and lr. */
+#define DRC_INLINE_INCDEC
+
+static uint8_t* gen_incdec_dword_inline(bool inc,Bitu prev) {
+	DrcFlagKind kind=DRC_FK_ADD;
+	Bitu size=2;
+	bool need_cf=true;
+	if (prev==t_UNKNOWN || (prev>=t_INCb && prev<=t_DECd)) need_cf=false;
+	else if (!gen_flag_kind(prev,kind,size) || !gen_flag_cc_ok(kind,size,2)) return nullptr;
+	if (prev>255) return nullptr;
+	DrcInlineMemFix fix;
+	gen_im_ld(temp1, &lflags.type, 4);					// ldr temp1, [lflags.type]
+	cache_addd( CMP_IMM(temp1, prev, 0) );					// cmp temp1, #prev
+	gen_im_jcc(fix, B_COND(DRC_CC_NE));					// bne slow
+	if (need_cf) {
+		gen_flags_redo(kind,size==0 ? 24u : (size==1 ? 16u : 0u));
+		gen_im_ld(temp2, &reg_flags, 4);				// ldr temp2, [reg_flags] (keeps the host flags)
+		const unsigned int cf=gen_flag_add_sense(kind) ? DRC_CC_CS : DRC_CC_CC;
+		cache_addd( 0x03800001u + ((uint32_t)cf << 28) + (temp2 << 12) + (temp2 << 16) );		// orr<cf> temp2, temp2, #1
+		cache_addd( 0x03c00001u + ((uint32_t)(cf ^ 1u) << 28) + (temp2 << 12) + (temp2 << 16) );	// bic<!cf> temp2, temp2, #1
+		gen_im_st(temp2, &reg_flags, 4);				// str temp2, [reg_flags]
+	}
+	gen_im_st(FC_OP1, &lflags.var1, 4);					// str a1, [var1]
+	if (inc) cache_addd( ADD_IMM(FC_RETOP, FC_OP1, 1, 0) );			// add a1, a1, #1
+	else cache_addd( SUB_IMM(FC_RETOP, FC_OP1, 1, 0) );			// sub a1, a1, #1
+	gen_im_st(FC_RETOP, &lflags.res, 4);					// str a1, [res]
+	gen_mov_dword_to_reg_imm(HOST_lr, (uint32_t)(inc ? t_INCd : t_DECd));
+	gen_im_st(HOST_lr, &lflags.type, 4);					// str lr, [type]
+	uint8_t* done = gen_im_b();						// b over the slow path
+	gen_im_fill_all(fix);
+	return done;
+}
+
+/* The Jcc (cc in BR_* order, the x86 condition code) right after gen_lazyflags_dword: lflags.type
+ * is ftype for sure, so the op is redone on the host from the stored lazy flags and the branch is
+ * taken on the host flags (the code in between changed them). Returns the position of the taken
+ * branch, for gen_fill_branch, as gen_create_branch_on_nonzero. */
+static DRC_PTR_SIZE_IM gen_lazyflags_jcc(unsigned int cc,Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size) || size!=2) E_Exit("gen_lazyflags_jcc: type %d",(int)ftype);
+	gen_flags_redo(kind,0);
+	const int c=gen_x86cc_to_host(cc,gen_flag_add_sense(kind));
+	if (c>=0) {
+		cache_addd( B_COND((unsigned int)c) );				// b<cond> taken
+	} else {
+		gen_cset_x86cc(cc,gen_flag_add_sense(kind),0);
+		cache_addd( CMP_IMM(FC_RETOP, 0, 0) );				// cmp a1, #0
+		cache_addd( B_COND(DRC_CC_NE) );				// bne taken
+	}
+	return (DRC_PTR_SIZE_IM)cache.pos-4;
+}
 #endif
