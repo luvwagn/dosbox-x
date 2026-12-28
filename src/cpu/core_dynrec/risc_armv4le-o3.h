@@ -996,7 +996,12 @@ static void gen_return_function(void) {
 
 // called when a call to a function can be replaced by a
 // call to a simpler function
-static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+#if C_TARGETCPU == ARMV7LE
+static uint32_t gen_lazycall_site_len(const uint8_t * pos);
+#endif
+
+// the call site at pos as gen_call_function_raw wrote it
+static void gen_fill_function_ptr_call(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION_DCODE
 	// try to avoid function calls but rather directly fill in code
 	switch (flags_type) {
@@ -1235,6 +1240,27 @@ static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
 	*(uint32_t*)(pos+12)=(uint32_t)fct_ptr;		// simple_func
 #endif
 #endif
+}
+
+// generate a call to a function without parameters that was already
+// written at pos; fct_ptr is the function without flag generation of flags_type
+static void gen_fill_function_ptr(uint8_t * pos,void* fct_ptr,Bitu flags_type) {
+#if C_TARGETCPU == ARMV7LE
+	/* an inline lazy flags sequence (gen_lazyflags_call_dword) is longer than a call: the
+	 * operation alone goes first, then a branch over the rest */
+	const uint32_t len=gen_lazycall_site_len(pos);
+	if (len) {
+		uint32_t tmp[4];
+		gen_fill_function_ptr_call((uint8_t*)tmp,fct_ptr,flags_type);	// nop, nop, the operation (or nop)
+		uint32_t * w=(uint32_t*)pos;
+		unsigned int n=0;
+		if (tmp[2]!=NOP) w[n++]=tmp[2];
+		// b to the end of the sequence
+		w[n]=0xea000000u | ((uint32_t)((int32_t)(len-n)-2) & 0x00ffffffu);
+		return;
+	}
+#endif
+	gen_fill_function_ptr_call(pos,fct_ptr,flags_type);
 }
 #endif
 
@@ -2077,5 +2103,64 @@ static uint8_t* gen_fpu_no_coprocessor_exception(void) {
 	uint8_t* pos=cache.pos;
 	cache_addd( B_COND(DRC_CC_EQ) );					// beq over the call
 	return pos;
+}
+
+
+/* ADD/SUB/CMP/AND/OR/XOR/TEST on dwords whose flags may be needed later: the lazy flags are set
+ * in the generated code where the dynrec_*_dword call would be (operands in FC_OP1/FC_OP2,
+ * result in FC_RETOP, the same stores as the helper). When the flags turn out not to be needed
+ * the flags optimization rewrites the sequence through gen_fill_function_ptr, which knows it by
+ * its first instruction (gen_lazycall_site_len). lflags is addressed from FC_REGS_ADDR, or
+ * through temp2 when it is too far from cpu_regs. */
+#define DRC_INLINE_LAZYCALL
+
+// lflags within reach of a load/store from FC_REGS_ADDR: the offset, else -1
+static int32_t gen_lflags_near(void) {
+	const intptr_t off=(intptr_t)((uintptr_t)&lflags-(uintptr_t)&cpu_regs);
+	return (off>=0 && off+(intptr_t)sizeof(lflags)<4096) ? (int32_t)off : -1;
+}
+
+// the first instruction of the sequence when lflags is near
+static uint32_t gen_lazycall_first_near(void) {
+	return STR_IMM(FC_OP1, FC_REGS_ADDR, (uint32_t)gen_lflags_near() + offsetof(LazyFlags,var1));
+}
+
+// instructions of the inline lazy flags sequence at pos, 0 when pos is not one
+static uint32_t gen_lazycall_site_len(const uint8_t * pos) {
+	const uint32_t first=*(const uint32_t*)pos;
+	if (gen_lflags_near()>=0) return (first==gen_lazycall_first_near()) ? 6u : 0u;
+	// far: movw temp2, #lo(&lflags); a call starts with movw temp1
+	return (first==MOVW(temp2, ((uint32_t)&lflags) & 0xffff)) ? 8u : 0u;
+}
+
+static void gen_lazyflags_call_dword(Bitu ftype) {
+	HostReg base=FC_REGS_ADDR;
+	uint32_t off;
+	const int32_t near=gen_lflags_near();
+	if (near>=0) {
+		off=(uint32_t)near;
+	} else {
+		cache_addd( MOVW(temp2, ((uint32_t)&lflags) & 0xffff) );	// movw temp2, #lo(&lflags)
+		cache_addd( MOVT(temp2, ((uint32_t)&lflags) >> 16) );		// movt temp2, #hi(&lflags)
+		base=temp2;
+		off=0;
+	}
+	HostReg res=FC_RETOP;
+	cache_addd( STR_IMM(FC_OP1, base, off + offsetof(LazyFlags,var1)) );	// str a1, [lflags.var1]
+	cache_addd( STR_IMM(FC_OP2, base, off + offsetof(LazyFlags,var2)) );	// str a2, [lflags.var2]
+	switch (ftype) {
+		case t_ADDd: cache_addd( ADD_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_SUBd: cache_addd( SUB_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_ANDd: cache_addd( AND_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_ORd: cache_addd( ORR_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		case t_XORd: cache_addd( EOR_REG_LSL_IMM(FC_RETOP, FC_OP1, FC_OP2, 0) ); break;
+		// CMP and TEST give no result: FC_RETOP stays (as after the call, which nothing reads)
+		case t_CMPd: res=temp1; cache_addd( SUB_REG_LSL_IMM(temp1, FC_OP1, FC_OP2, 0) ); break;
+		case t_TESTd: res=temp1; cache_addd( AND_REG_LSL_IMM(temp1, FC_OP1, FC_OP2, 0) ); break;
+		default: E_Exit("gen_lazyflags_call_dword: type %d",(int)ftype);
+	}
+	cache_addd( STR_IMM(res, base, off + offsetof(LazyFlags,res)) );	// str res, [lflags.res]
+	cache_addd( MOV_IMM(temp1, (uint32_t)ftype, 0) );			// mov temp1, #type
+	cache_addd( STR_IMM(temp1, base, off + offsetof(LazyFlags,type)) );	// str temp1, [lflags.type]
 }
 #endif
