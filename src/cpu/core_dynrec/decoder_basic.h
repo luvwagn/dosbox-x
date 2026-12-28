@@ -1816,10 +1816,89 @@ static struct {
 	uint8_t* pos;
 	void* fct_ptr;
 	Bitu ftype;
+#ifdef DRC_INLINE_HOSTFLAGS
+	DrcFlagsSeq seq;	// the code at pos when it is not a call (seq.len not 0)
+	bool keep_s;		// a later instruction takes CF from the host's flags of this one
+#endif
 } mf_functions[64];
 
-static void InitFlagsOptimization(void) {
+#ifdef DRC_INLINE_HOSTFLAGS
+/* The type of the lazy flags before the instruction being translated, when it is known at
+ * translation time, else 0: set by an instruction that always leaves lflags with that type
+ * (dyn_flags_type_set), kept over instructions that leave the flags alone (dyn_track_flags). */
+static Bitu drc_known_type=0;
+static Bitu drc_set_type=0;		// set by the instruction being translated
+static Bitu drc_track_op=0;		// its opcode, 0F xx as 1xxh
+static int drc_hf_entry=-1;		// the queued entry of the last inline sequence, -1 for none
+
+static void dyn_flags_type_set(Bitu flags_type) {
+	drc_set_type=flags_type;
+}
+
+// called before each instruction, for the one before it
+static void dyn_track_flags(void) {
+	const Bitu op=drc_track_op;
+	if (drc_set_type) {
+		drc_known_type=drc_set_type;
+	} else if (!((op>=0x50 && op<=0x5f) || op==0x68 || op==0x6a ||	// push, pop reg; push imm
+		(op>=0x86 && op<=0x8b) || op==0x8d ||			// xchg, mov, lea
+		(op>=0x90 && op<=0x99) ||				// nop, xchg, cbw, cwd
+		(op>=0xa0 && op<=0xa3) || (op>=0xb0 && op<=0xbf) ||	// mov
+		op==0xc6 || op==0xc7 ||					// mov
+		(op>=0x190 && op<=0x19f) ||				// setcc
+		op==0x1b6 || op==0x1b7 || op==0x1be || op==0x1bf)) {	// movzx, movsx
+		drc_known_type=0;
+	}
+	drc_set_type=0;
+	drc_track_op=0;
+}
+
+// the last queued entry is the sequence just generated
+static void dyn_flags_seq_queued(void) {
+	mf_functions[mf_functions_num-1].seq=drc_flags_seq;
+	drc_hf_entry=(int)mf_functions_num-1;
+}
+#endif
+
+// replace the queued function with its simpler variant
+static void dyn_fill_queued(Bitu ct) {
+	if (!mf_functions[ct].pos) return;
+#ifdef DRC_INLINE_HOSTFLAGS
+	if (mf_functions[ct].seq.len) {
+		gen_fill_flags_seq(mf_functions[ct].pos,mf_functions[ct].seq,mf_functions[ct].keep_s);
+		return;
+	}
+#endif
+	gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
+}
+
+static void dyn_queue_entry(uint8_t* pos,void* fct_ptr,Bitu flags_type) {
+	mf_functions[mf_functions_num].pos=pos;
+	mf_functions[mf_functions_num].fct_ptr=fct_ptr;
+	mf_functions[mf_functions_num].ftype=flags_type;
+#ifdef DRC_INLINE_HOSTFLAGS
+	mf_functions[mf_functions_num].seq.len=0;
+	mf_functions[mf_functions_num].keep_s=false;
+#endif
+	mf_functions_num++;
+}
+
+// forget the queued functions
+static void dyn_queue_clear(void) {
 	mf_functions_num=0;
+#ifdef DRC_INLINE_HOSTFLAGS
+	drc_hf_entry=-1;
+#endif
+}
+
+static void InitFlagsOptimization(void) {
+	dyn_queue_clear();
+#ifdef DRC_INLINE_HOSTFLAGS
+	drc_known_type=0;
+	drc_set_type=0;
+	drc_track_op=0;
+	gen_hostflags_forget();
+#endif
 }
 
 // replace all queued functions with their simpler variants
@@ -1828,9 +1907,9 @@ static void InitFlagsOptimization(void) {
 static void InvalidateFlags(void) {
 #ifdef DRC_FLAGS_INVALIDATION
 	for (Bitu ct=0; ct<mf_functions_num; ct++) {
-		if (mf_functions[ct].pos) gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
+		dyn_fill_queued(ct);
 	}
-	mf_functions_num=0;
+	dyn_queue_clear();
 #endif
 }
 
@@ -1840,12 +1919,10 @@ static void InvalidateFlags(void) {
 template <typename T> static void InvalidateFlags(const T current_simple_function,Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION
 	for (Bitu ct=0; ct<mf_functions_num; ct++) {
-		if (mf_functions[ct].pos) gen_fill_function_ptr(mf_functions[ct].pos,mf_functions[ct].fct_ptr,mf_functions[ct].ftype);
+		dyn_fill_queued(ct);
 	}
-	mf_functions_num=1;
-	mf_functions[0].pos=cache.pos;
-	mf_functions[0].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
-	mf_functions[0].ftype=flags_type;
+	dyn_queue_clear();
+	dyn_queue_entry(cache.pos,reinterpret_cast<void*>((uintptr_t)current_simple_function),flags_type);
 #endif
 }
 
@@ -1854,10 +1931,7 @@ template <typename T> static void InvalidateFlags(const T current_simple_functio
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION
-	mf_functions[mf_functions_num].pos=cache.pos;
-	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
-	mf_functions[mf_functions_num].ftype=flags_type;
-	mf_functions_num++;
+	dyn_queue_entry(cache.pos,reinterpret_cast<void*>((uintptr_t)current_simple_function),flags_type);
 #endif
 }
 
@@ -1866,10 +1940,7 @@ template <typename T> static void InvalidateFlagsPartially(const T current_simpl
 // this function can be replaced by a simpler one as well
 template <typename T> static void InvalidateFlagsPartially(const T current_simple_function,DRC_PTR_SIZE_IM cpos,Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION
-	mf_functions[mf_functions_num].pos=(uint8_t*)cpos;
-	mf_functions[mf_functions_num].fct_ptr=reinterpret_cast<void*>((uintptr_t)current_simple_function);
-	mf_functions[mf_functions_num].ftype=flags_type;
-	mf_functions_num++;
+	dyn_queue_entry((uint8_t*)cpos,reinterpret_cast<void*>((uintptr_t)current_simple_function),flags_type);
 #endif
 }
 
@@ -1883,10 +1954,7 @@ static Bitu drc_lazy_jcc_ftype=0;
 // the inline conditions of a following Jcc look at the type of the last queued entry
 static void dyn_queue_ftype(Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION
-	mf_functions[mf_functions_num].pos=nullptr;
-	mf_functions[mf_functions_num].fct_ptr=nullptr;
-	mf_functions[mf_functions_num].ftype=flags_type;
-	mf_functions_num++;
+	dyn_queue_entry(nullptr,nullptr,flags_type);
 #else
 	(void)flags_type;
 #endif
@@ -1942,7 +2010,7 @@ static void AcquireFlags(Bitu flags_mask) {
 	(void)flags_mask;
 
 #ifdef DRC_FLAGS_INVALIDATION
-	mf_functions_num=0;
+	dyn_queue_clear();
 #endif
 }
 

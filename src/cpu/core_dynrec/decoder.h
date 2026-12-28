@@ -243,6 +243,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.ea_seg=DRC_EA_SEG_NONE;
 		decode.cycles++;
 		decode.op_start=decode.code;
+#ifdef DRC_INLINE_HOSTFLAGS
+		dyn_track_flags();
+#endif
 #ifdef DYN_IDLE_SKIP
 		dyn_idle_next(decode.op_start,decode.code_start);
 #endif
@@ -262,6 +265,9 @@ restart_prefix:
 					(decode.page.invmap[decode.page.index-1]>=4))) goto illegalopcode;
 			}
 		}
+#ifdef DRC_INLINE_HOSTFLAGS
+		drc_track_op=opcode;
+#endif
 		switch (opcode) {
 		// instructions 'op reg8,reg8' and 'op [],reg8'
 		case 0x00:dyn_dop_ebgb(DOP_ADD);break;
@@ -351,6 +357,9 @@ restart_prefix:
 		case 0x0f:
 		{
 			Bitu dual_code=decode_fetchb();
+#ifdef DRC_INLINE_HOSTFLAGS
+			drc_track_op=0x100u+dual_code;
+#endif
 			switch (dual_code) {
 				case 0x00:
 					if ((reg_flags & FLAG_VM) || (!cpu.pmode)) goto illegalopcode;
