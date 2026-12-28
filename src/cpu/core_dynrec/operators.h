@@ -403,45 +403,78 @@ static void DRC_CALL_CONV dynrec_test_dword_simple(uint32_t op1,uint32_t op2) {
 }
 
 
+#ifdef DRC_INLINE_HOSTFLAGS
+// the operation just queued (InvalidateFlags): inline, or the call when the backend can't
+#define DYN_FLAGS_DOP(call,ftype) do {											\
+		if (gen_hostflags_ok()) { gen_hostflags_dop(ftype); dyn_flags_seq_queued(); }	\
+		else { call; }																\
+		dyn_flags_type_set(ftype);													\
+	} while (0)
+#define DYN_FLAGS_TYPE_SET(ftype) dyn_flags_type_set(ftype)
+
+/* ADC/SBB dword inline when CF is known without asking lflags for the type. With CF from the host's
+ * flags of the instruction that set it, that one stays queued: its lazy flags can still be dropped,
+ * and then it only sets the host's flags. */
+static bool dyn_dop_dword_adc_inline(Bitu ftype) {
+	if (!gen_hostflags_ok()) return false;
+	const bool from_host=gen_hostflags_has_carry();
+	const Bitu known=drc_known_type;
+	if (!from_host && !gen_known_carry_ok(known)) return false;
+	if (from_host && drc_hf_entry>=0 && mf_functions[drc_hf_entry].seq.keep) mf_functions[drc_hf_entry].keep_s=true;
+	else AcquireFlags(FLAG_CF);
+	if (ftype==t_ADCd) InvalidateFlagsPartially(dynrec_adc_dword_simple,ftype);
+	else InvalidateFlagsPartially(dynrec_sbb_dword_simple,ftype);
+	gen_hostflags_adc(ftype,from_host,known);
+	dyn_flags_seq_queued();
+	dyn_flags_type_set(ftype);
+	return true;
+}
+#else
+#define DYN_FLAGS_DOP(call,ftype) call
+#define DYN_FLAGS_TYPE_SET(ftype)
+#endif
+
 static void dyn_dop_byte_gencall(DualOps op) {
 	switch (op) {
 		case DOP_ADD:
 			InvalidateFlags(dynrec_add_byte_simple,t_ADDb);
-			gen_call_function_raw(dynrec_add_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_add_byte),t_ADDb);
 			break;
 		case DOP_ADC:
 			AcquireFlags(FLAG_CF);
 			InvalidateFlagsPartially(dynrec_adc_byte_simple,t_ADCb);
 			gen_call_function_raw(dynrec_adc_byte);
+			DYN_FLAGS_TYPE_SET(t_ADCb);
 			break;
 		case DOP_SUB:
 			InvalidateFlags(dynrec_sub_byte_simple,t_SUBb);
-			gen_call_function_raw(dynrec_sub_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_sub_byte),t_SUBb);
 			break;
 		case DOP_SBB:
 			AcquireFlags(FLAG_CF);
 			InvalidateFlagsPartially(dynrec_sbb_byte_simple,t_SBBb);
 			gen_call_function_raw(dynrec_sbb_byte);
+			DYN_FLAGS_TYPE_SET(t_SBBb);
 			break;
 		case DOP_CMP:
 			InvalidateFlags(dynrec_cmp_byte_simple,t_CMPb);
-			gen_call_function_raw(dynrec_cmp_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_cmp_byte),t_CMPb);
 			break;
 		case DOP_XOR:
 			InvalidateFlags(dynrec_xor_byte_simple,t_XORb);
-			gen_call_function_raw(dynrec_xor_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_xor_byte),t_XORb);
 			break;
 		case DOP_AND:
 			InvalidateFlags(dynrec_and_byte_simple,t_ANDb);
-			gen_call_function_raw(dynrec_and_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_and_byte),t_ANDb);
 			break;
 		case DOP_OR:
 			InvalidateFlags(dynrec_or_byte_simple,t_ORb);
-			gen_call_function_raw(dynrec_or_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_or_byte),t_ORb);
 			break;
 		case DOP_TEST:
 			InvalidateFlags(dynrec_test_byte_simple,t_TESTb);
-			gen_call_function_raw(dynrec_test_byte);
+			DYN_FLAGS_DOP(gen_call_function_raw(dynrec_test_byte),t_TESTb);
 			break;
 		default: IllegalOptionDynrec("dyn_dop_byte_gencall");
 	}
@@ -481,46 +514,57 @@ static bool dyn_dop_dword_lazyinline(DualOps op) {
 static void dyn_dop_word_gencall(DualOps op,bool dword) {
 	if (dword) {
 #ifdef DRC_INLINE_LAZYFLAGS
+#ifdef DRC_INLINE_HOSTFLAGS
+		if (!gen_hostflags_ok())
+#endif
 		if (dyn_dop_dword_lazyinline(op)) return;
 #endif
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_dword_simple,t_ADDd);
-				DYN_DWORD_LAZYCALL(dynrec_add_dword,t_ADDd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_add_dword,t_ADDd),t_ADDd);
 				break;
 			case DOP_ADC:
+#ifdef DRC_INLINE_HOSTFLAGS
+				if (dyn_dop_dword_adc_inline(t_ADCd)) break;
+#endif
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_adc_dword_simple,t_ADCd);
 				gen_call_function_raw(dynrec_adc_dword);
+				DYN_FLAGS_TYPE_SET(t_ADCd);
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_dword_simple,t_SUBd);
-				DYN_DWORD_LAZYCALL(dynrec_sub_dword,t_SUBd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_sub_dword,t_SUBd),t_SUBd);
 				break;
 			case DOP_SBB:
+#ifdef DRC_INLINE_HOSTFLAGS
+				if (dyn_dop_dword_adc_inline(t_SBBd)) break;
+#endif
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_sbb_dword_simple,t_SBBd);
 				gen_call_function_raw(dynrec_sbb_dword);
+				DYN_FLAGS_TYPE_SET(t_SBBd);
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_dword_simple,t_CMPd);
-				DYN_DWORD_LAZYCALL(dynrec_cmp_dword,t_CMPd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_cmp_dword,t_CMPd),t_CMPd);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_dword_simple,t_XORd);
-				DYN_DWORD_LAZYCALL(dynrec_xor_dword,t_XORd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_xor_dword,t_XORd),t_XORd);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_dword_simple,t_ANDd);
-				DYN_DWORD_LAZYCALL(dynrec_and_dword,t_ANDd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_and_dword,t_ANDd),t_ANDd);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_dword_simple,t_ORd);
-				DYN_DWORD_LAZYCALL(dynrec_or_dword,t_ORd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_or_dword,t_ORd),t_ORd);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_dword_simple,t_TESTd);
-				DYN_DWORD_LAZYCALL(dynrec_test_dword,t_TESTd);
+				DYN_FLAGS_DOP(DYN_DWORD_LAZYCALL(dynrec_test_dword,t_TESTd),t_TESTd);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_dword_gencall");
 		}
@@ -528,41 +572,43 @@ static void dyn_dop_word_gencall(DualOps op,bool dword) {
 		switch (op) {
 			case DOP_ADD:
 				InvalidateFlags(dynrec_add_word_simple,t_ADDw);
-				gen_call_function_raw(dynrec_add_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_add_word),t_ADDw);
 				break;
 			case DOP_ADC:
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_adc_word_simple,t_ADCw);
 				gen_call_function_raw(dynrec_adc_word);
+				DYN_FLAGS_TYPE_SET(t_ADCw);
 				break;
 			case DOP_SUB:
 				InvalidateFlags(dynrec_sub_word_simple,t_SUBw);
-				gen_call_function_raw(dynrec_sub_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_sub_word),t_SUBw);
 				break;
 			case DOP_SBB:
 				AcquireFlags(FLAG_CF);
 				InvalidateFlagsPartially(dynrec_sbb_word_simple,t_SBBw);
 				gen_call_function_raw(dynrec_sbb_word);
+				DYN_FLAGS_TYPE_SET(t_SBBw);
 				break;
 			case DOP_CMP:
 				InvalidateFlags(dynrec_cmp_word_simple,t_CMPw);
-				gen_call_function_raw(dynrec_cmp_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_cmp_word),t_CMPw);
 				break;
 			case DOP_XOR:
 				InvalidateFlags(dynrec_xor_word_simple,t_XORw);
-				gen_call_function_raw(dynrec_xor_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_xor_word),t_XORw);
 				break;
 			case DOP_AND:
 				InvalidateFlags(dynrec_and_word_simple,t_ANDw);
-				gen_call_function_raw(dynrec_and_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_and_word),t_ANDw);
 				break;
 			case DOP_OR:
 				InvalidateFlags(dynrec_or_word_simple,t_ORw);
-				gen_call_function_raw(dynrec_or_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_or_word),t_ORw);
 				break;
 			case DOP_TEST:
 				InvalidateFlags(dynrec_test_word_simple,t_TESTw);
-				gen_call_function_raw(dynrec_test_word);
+				DYN_FLAGS_DOP(gen_call_function_raw(dynrec_test_word),t_TESTw);
 				break;
 			default: IllegalOptionDynrec("dyn_dop_word_gencall");
 		}
@@ -709,15 +755,34 @@ static uint32_t DRC_CALL_CONV dynrec_neg_dword_simple(uint32_t op) {
 }
 
 
+#ifdef DRC_INLINE_HOSTFLAGS
+// for the inline INC and DEC: CF into reg_flags, op returned
+static uint32_t DRC_CALL_CONV dynrec_load_cf_keep(uint32_t op) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_load_cf_keep(uint32_t op) {
+	LoadCF;
+	return op;
+}
+
+#define DYN_FLAGS_INCDEC(call,ftype) do {											\
+		if (gen_hostflags_ok()) {													\
+			gen_hostflags_incdec(ftype,drc_known_type,dynrec_load_cf_keep);			\
+			dyn_flags_seq_queued();													\
+		} else { call; }															\
+		dyn_flags_type_set(ftype);													\
+	} while (0)
+#else
+#define DYN_FLAGS_INCDEC(call,ftype) call
+#endif
+
 static void dyn_sop_byte_gencall(SingleOps op) {
 	switch (op) {
 		case SOP_INC:
 			InvalidateFlagsPartially(dynrec_inc_byte_simple,t_INCb);
-			gen_call_function_raw(dynrec_inc_byte);
+			DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_inc_byte),t_INCb);
 			break;
 		case SOP_DEC:
 			InvalidateFlagsPartially(dynrec_dec_byte_simple,t_DECb);
-			gen_call_function_raw(dynrec_dec_byte);
+			DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_dec_byte),t_DECb);
 			break;
 		case SOP_NOT:
 			gen_call_function_raw(dynrec_not_byte);
@@ -725,6 +790,7 @@ static void dyn_sop_byte_gencall(SingleOps op) {
 		case SOP_NEG:
 			InvalidateFlags(dynrec_neg_byte_simple,t_NEGb);
 			gen_call_function_raw(dynrec_neg_byte);
+			DYN_FLAGS_TYPE_SET(t_NEGb);
 			break;
 		default: IllegalOptionDynrec("dyn_sop_byte_gencall");
 	}
@@ -748,16 +814,19 @@ static bool dyn_sop_dword_incdec_inline(SingleOps op) {
 static void dyn_sop_word_gencall(SingleOps op,bool dword) {
 	if (dword) {
 #ifdef DRC_INLINE_INCDEC
+#ifdef DRC_INLINE_HOSTFLAGS
+		if (!gen_hostflags_ok())
+#endif
 		if (dyn_sop_dword_incdec_inline(op)) return;
 #endif
 		switch (op) {
 			case SOP_INC:
 				InvalidateFlagsPartially(dynrec_inc_dword_simple,t_INCd);
-				gen_call_function_raw(dynrec_inc_dword);
+				DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_inc_dword),t_INCd);
 				break;
 			case SOP_DEC:
 				InvalidateFlagsPartially(dynrec_dec_dword_simple,t_DECd);
-				gen_call_function_raw(dynrec_dec_dword);
+				DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_dec_dword),t_DECd);
 				break;
 			case SOP_NOT:
 				gen_call_function_raw(dynrec_not_dword);
@@ -765,6 +834,7 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
 			case SOP_NEG:
 				InvalidateFlags(dynrec_neg_dword_simple,t_NEGd);
 				gen_call_function_raw(dynrec_neg_dword);
+				DYN_FLAGS_TYPE_SET(t_NEGd);
 				break;
 			default: IllegalOptionDynrec("dyn_sop_dword_gencall");
 		}
@@ -772,11 +842,11 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
 		switch (op) {
 			case SOP_INC:
 				InvalidateFlagsPartially(dynrec_inc_word_simple,t_INCw);
-				gen_call_function_raw(dynrec_inc_word);
+				DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_inc_word),t_INCw);
 				break;
 			case SOP_DEC:
 				InvalidateFlagsPartially(dynrec_dec_word_simple,t_DECw);
-				gen_call_function_raw(dynrec_dec_word);
+				DYN_FLAGS_INCDEC(gen_call_function_raw(dynrec_dec_word),t_DECw);
 				break;
 			case SOP_NOT:
 				gen_call_function_raw(dynrec_not_word);
@@ -784,6 +854,7 @@ static void dyn_sop_word_gencall(SingleOps op,bool dword) {
 			case SOP_NEG:
 				InvalidateFlags(dynrec_neg_word_simple,t_NEGw);
 				gen_call_function_raw(dynrec_neg_word);
+				DYN_FLAGS_TYPE_SET(t_NEGw);
 				break;
 			default: IllegalOptionDynrec("dyn_sop_word_gencall");
 		}
@@ -1207,6 +1278,29 @@ static uint32_t DRC_CALL_CONV dynrec_sar_dword_simple(uint32_t op1,uint8_t op2) 
 	else return op1 >> op2;
 }
 
+// SHL, SHR, SAR by a constant count inline (size 0 byte, 1 word, 2 dword; the operand in FC_OP1, the
+// result in FC_RETOP); false when the count has to go into FC_OP2 for dyn_shift_*_gencall
+static bool dyn_shift_const_inline(ShiftOps op,Bitu size,Bitu count) {
+#ifdef DRC_INLINE_HOSTFLAGS
+	Bitu ftype;
+	switch (op) {
+		case SHIFT_SHL: case SHIFT_SAL: ftype=t_SHLb+size; break;
+		case SHIFT_SHR: ftype=t_SHRb+size; break;
+		case SHIFT_SAR: ftype=t_SARb+size; break;
+		default: return false;
+	}
+	if (!gen_hostflags_shift_ok(ftype,count)) return false;
+	InvalidateFlags(dynrec_shl_dword_simple,ftype);		// a count that is not 0 sets all flags
+	gen_hostflags_shift(ftype,count);
+	dyn_flags_seq_queued();
+	dyn_flags_type_set(ftype);
+	return true;
+#else
+	(void)op; (void)size; (void)count;
+	return false;
+#endif
+}
+
 static void dyn_shift_byte_gencall(ShiftOps op) {
 	switch (op) {
 		case SHIFT_ROL:
@@ -1522,6 +1616,9 @@ static uint32_t DRC_CALL_CONV dynrec_bt_offset_d32(uint32_t off,uint32_t bit) {
 }
 
 static void dyn_branchflag_to_reg(BranchTypes btype) {
+#ifdef DRC_INLINE_HOSTFLAGS
+	if (gen_hostflags_cset((unsigned int)btype,drc_known_type)) return;
+#endif
 #ifdef DRC_INLINE_CONDITIONS
 	// the type of the last flag-setting instruction of this block, checked at run time
 	uint8_t* done=nullptr;

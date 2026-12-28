@@ -2163,4 +2163,372 @@ static void gen_lazyflags_call_dword(Bitu ftype) {
 	cache_addd( MOV_IMM(temp1, (uint32_t)ftype, 0) );			// mov temp1, #type
 	cache_addd( STR_IMM(temp1, base, off + offsetof(LazyFlags,type)) );	// str temp1, [lflags.type]
 }
+
+/* Lazy flags set in the generated code, with the operation done by the host's flag-setting
+ * instruction (the operand in the top bits for bytes and words, so NZCV are those of the narrow
+ * operation): ADD, SUB, CMP, AND, OR, XOR, TEST, INC and DEC of all sizes, SHL, SHR and SAR by a
+ * constant, ADC and SBB of dwords. The stores to lflags are those of the dynrec_* helpers.
+ *
+ * While nothing emitted since changes the host's flags (gen_hostflags_live), a Jcc, a SETcc or an
+ * instruction that needs CF takes them from there. Failing that, the type in lflags is known at
+ * translation time (drc_known_type, decoder_basic.h) and the operation is redone without a check.
+ *
+ * What the flags optimization leaves of a sequence when its flags are not needed is described in
+ * drc_flags_seq, which the caller puts into the queued entry. Only used when lflags is within
+ * reach of FC_REGS_ADDR (gen_hostflags_ok). */
+#define DRC_INLINE_HOSTFLAGS
+
+#define IM_S_BIT 0x00100000u
+#define IM_ADC_REG(rd, rn, rm) (0xe0a00000u + ((rd) << 12) + ((rn) << 16) + (rm))	// adc rd, rn, rm
+#define IM_SBC_REG(rd, rn, rm) (0xe0c00000u + ((rd) << 12) + ((rn) << 16) + (rm))	// sbc rd, rn, rm
+
+struct DrcFlagsSeq {
+	uint32_t alone[2];		// the operation without flags
+	uint32_t keep;			// the operation when only the host's flags are needed, 0 for none
+	uint8_t n;			// instructions in alone
+	uint8_t at;			// where the operation without flags goes, in instructions
+	uint8_t len;			// instructions in the sequence, 0: not a sequence but a call
+};
+static DrcFlagsSeq drc_flags_seq;
+
+static const uint8_t * drc_hf_pos=nullptr;	// the end of the last sequence
+static Bitu drc_hf_type=0;			// its lazy flags type
+
+static bool gen_hostflags_ok(void) {
+	return gen_lflags_near()>=0;
+}
+
+static void gen_hostflags_forget(void) {
+	drc_hf_pos=nullptr;
+}
+
+// cut the sequence at pos down to the operation (setting the host's flags with keep_s)
+static void gen_fill_flags_seq(uint8_t * pos,const DrcFlagsSeq& seq,bool keep_s) {
+	uint32_t * const w=(uint32_t*)pos;
+	unsigned int i=seq.at;
+	if (keep_s) w[i++]=seq.keep;
+	else for (unsigned int n=0;n<seq.n;n++) w[i++]=seq.alone[n];
+	const unsigned int left=seq.len-i;
+	if (left==1) w[i]=NOP;
+	else if (left>1) w[i]=B_COND(DRC_CC_AL) | (left-2);			// b to the end
+}
+
+// ins leaves the host's flags alone and goes on to the next instruction (only what this backend
+// emits between two operations is known here, anything else gives false)
+static bool gen_hostflags_neutral(uint32_t ins) {
+	if ((ins>>28)!=DRC_CC_AL) return false;
+	const uint32_t rd=(ins>>12) & 15u;
+	switch ((ins>>25) & 7u) {
+	case 0:
+		if ((ins & 0x90u)==0x90u) return (ins & 0x60u)!=0 && rd!=15;	// ldrh, strh and the like; not multiplies
+		/* fall through */
+	case 1:
+		if ((ins & 0x0fb00000u)==0x03000000u) return rd!=15;		// movw, movt
+		if ((ins & 0x01900000u)==0x01000000u) return false;		// other instructions in the place of tst..cmn
+		return (ins & IM_S_BIT)==0 && rd!=15;				// data processing without s
+	case 2:
+		return rd!=15;							// ldr, str, ldrb, strb [rn, #imm]
+	case 3:
+		if (ins & 0x10u) return (ins & 0x0f800070u)==0x06800070u && rd!=15;	// sxtb, sxth, uxtb, uxth
+		return rd!=15;							// ldr, str, ldrb, strb [rn, rm]
+	default:
+		return false;
+	}
+}
+
+// the host's flags at cache.pos are those of the last sequence
+static bool gen_hostflags_live(void) {
+	if (drc_hf_pos==nullptr || drc_hf_pos>cache.pos || cache.pos-drc_hf_pos>32*4) return false;
+	for (const uint8_t * p=drc_hf_pos;p<cache.pos;p+=4) {
+		if (!gen_hostflags_neutral(*(const uint32_t*)p)) return false;
+	}
+	return true;
+}
+
+// what the host's C is after the operation: 1 CF, 0 the inverse of CF, -1 neither
+static int gen_hostflags_carry_sense(Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size)) return -1;
+	switch (kind) {
+	case DRC_FK_ADD: case DRC_FK_ADC: case DRC_FK_SHIFT: return 1;	// a shift: the last bit shifted out
+	case DRC_FK_SUB: case DRC_FK_SBB: return 0;
+	default: return -1;
+	}
+}
+
+static bool gen_hostflags_has_carry(void) {
+	return gen_hostflags_live() && gen_hostflags_carry_sense(drc_hf_type)>=0;
+}
+
+// the host condition for x86 condition cc after a sequence of type ftype, or -1
+static int gen_hostflags_cond(unsigned int cc,Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size)) return -1;
+	cc&=15;
+	if (kind==DRC_FK_LOGIC) {						// N and Z only; CF and OF are clear
+		static const int8_t logic_map[16]={
+			-1, -1, -1, -1, DRC_CC_EQ, DRC_CC_NE, DRC_CC_EQ, DRC_CC_NE,
+			DRC_CC_MI, DRC_CC_PL, -1, -1, DRC_CC_MI, DRC_CC_PL, -1, -1 };
+		return logic_map[cc];
+	}
+	if (kind==DRC_FK_SHIFT) {						// N, Z and C
+		if (cc==2 || cc==3) return gen_x86cc_to_host(cc,true);
+	}
+	if (!gen_flag_cc_ok(kind,size,cc)) return -1;
+	return gen_x86cc_to_host(cc,gen_flag_add_sense(kind));
+}
+
+// str res, [lflags.res]; lflags.type = ftype; the end of every sequence
+static void gen_hostflags_end(Bitu ftype) {
+	const uint32_t off=(uint32_t)gen_lflags_near();
+	cache_addd( MOV_IMM(temp1, (uint32_t)ftype, 0) );			// mov temp1, #type
+	cache_addd( STR_IMM(temp1, FC_REGS_ADDR, off + offsetof(LazyFlags,type)) );	// str temp1, [lflags.type]
+	drc_hf_pos=cache.pos;
+	drc_hf_type=ftype;
+}
+
+static void gen_hostflags_seq(const uint8_t * start,const uint8_t * at,unsigned int n,uint32_t a0,uint32_t a1,uint32_t keep) {
+	drc_flags_seq.alone[0]=a0;
+	drc_flags_seq.alone[1]=a1;
+	drc_flags_seq.keep=keep;
+	drc_flags_seq.n=(uint8_t)n;
+	drc_flags_seq.at=(uint8_t)((at-start)/4);
+	drc_flags_seq.len=(uint8_t)((cache.pos-start)/4);
+}
+
+// ADD, SUB, CMP, AND, OR, XOR, TEST: FC_RETOP = FC_OP1 op FC_OP2 (CMP and TEST: no result)
+static void gen_hostflags_dop(Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size) || (kind!=DRC_FK_ADD && kind!=DRC_FK_SUB && kind!=DRC_FK_LOGIC))
+		E_Exit("gen_hostflags_dop: type %d",(int)ftype);
+	const uint32_t off=(uint32_t)gen_lflags_near();
+	const uint8_t * const start=cache.pos;
+	const uint32_t shift=(size==0) ? 24u : (size==1 ? 16u : 0u);
+	const bool noresult=(ftype>=t_CMPb && ftype<=t_CMPd) || (ftype>=t_TESTb && ftype<=t_TESTd);
+	const HostReg res=noresult ? temp1 : FC_RETOP;
+	uint32_t op;
+	if (kind==DRC_FK_ADD) op=ADD_REG_LSL_IMM(res, FC_OP1, FC_OP2, 0);
+	else if (kind==DRC_FK_SUB) op=SUB_REG_LSL_IMM(res, FC_OP1, FC_OP2, 0);
+	else if (ftype>=t_ORb && ftype<=t_ORd) op=ORR_REG_LSL_IMM(res, FC_OP1, FC_OP2, 0);
+	else if (ftype>=t_XORb && ftype<=t_XORd) op=EOR_REG_LSL_IMM(res, FC_OP1, FC_OP2, 0);
+	else op=AND_REG_LSL_IMM(res, FC_OP1, FC_OP2, 0);
+
+	cache_addd( STR_IMM(FC_OP1, FC_REGS_ADDR, off + offsetof(LazyFlags,var1)) );	// str a1, [lflags.var1]
+	cache_addd( STR_IMM(FC_OP2, FC_REGS_ADDR, off + offsetof(LazyFlags,var2)) );	// str a2, [lflags.var2]
+	if (!shift) {
+		cache_addd( op | IM_S_BIT );					// <op>s res, a1, a2
+		cache_addd( STR_IMM(res, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str res, [lflags.res]
+	} else if (kind==DRC_FK_LOGIC) {
+		cache_addd( op );						// <op> res, a1, a2
+		cache_addd( STR_IMM(res, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str res, [lflags.res]
+		cache_addd( MOVS_REG_LSL_IMM(temp1, res, shift) );		// movs temp1, res, lsl #shift
+	} else {
+		cache_addd( MOV_REG_LSL_IMM(temp1, FC_OP1, shift) );		// mov temp1, a1, lsl #shift
+		if (kind==DRC_FK_ADD) cache_addd( ADD_REG_LSL_IMM(temp1, temp1, FC_OP2, shift) | IM_S_BIT );	// adds temp1, temp1, a2, lsl #shift
+		else cache_addd( SUB_REG_LSL_IMM(temp1, temp1, FC_OP2, shift) | IM_S_BIT );	// subs temp1, temp1, a2, lsl #shift
+		cache_addd( MOV_REG_LSR_IMM(res, temp1, shift) );		// mov res, temp1, lsr #shift
+		cache_addd( STR_IMM(res, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str res, [lflags.res]
+	}
+	gen_hostflags_end(ftype);
+	gen_hostflags_seq(start,start,noresult ? 0u : 1u,op,0,(shift || kind==DRC_FK_LOGIC) ? 0u : (op | IM_S_BIT));
+}
+
+// SHL, SHR, SAR by a constant below the operand size: FC_RETOP = FC_OP1 shifted (the count is not
+// needed in FC_OP2). x86's CF is the last bit shifted out, as the host's C.
+static bool gen_hostflags_shift_ok(Bitu ftype,Bitu count) {
+	DrcFlagKind kind;
+	Bitu size;
+	return gen_hostflags_ok() && gen_flag_kind(ftype,kind,size) && kind==DRC_FK_SHIFT && count>=1 && count<(8u<<size);
+}
+
+static void gen_hostflags_shift(Bitu ftype,Bitu count) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size)) E_Exit("gen_hostflags_shift: type %d",(int)ftype);
+	const uint32_t off=(uint32_t)gen_lflags_near();
+	const uint8_t * const start=cache.pos;
+	const uint32_t shift=(size==0) ? 24u : (size==1 ? 16u : 0u);
+	const bool left=(ftype>=t_SHLb && ftype<=t_SHLd);
+	const bool arith=(ftype>=t_SARb && ftype<=t_SARd);
+
+	cache_addd( STR_IMM(FC_OP1, FC_REGS_ADDR, off + offsetof(LazyFlags,var1)) );	// str a1, [lflags.var1]
+	cache_addd( MOV_IMM(temp1, (uint32_t)count, 0) );			// mov temp1, #count
+	cache_addd( STRB_IMM(temp1, FC_REGS_ADDR, off + offsetof(LazyFlags,var2)) );	// strb temp1, [lflags.var2]
+	const uint32_t op=left ? MOV_REG_LSL_IMM(FC_RETOP, FC_OP1, (uint32_t)count)
+		: (arith ? MOV_REG_ASR_IMM(FC_RETOP, FC_OP1, (uint32_t)count) : MOV_REG_LSR_IMM(FC_RETOP, FC_OP1, (uint32_t)count));
+	uint32_t ext=0;
+	if (left && shift) {
+		cache_addd( MOVS_REG_LSL_IMM(temp1, FC_OP1, shift + (uint32_t)count) );	// movs temp1, a1, lsl #(shift+count)
+		cache_addd( MOV_REG_LSR_IMM(FC_RETOP, temp1, shift) );		// mov a1, temp1, lsr #shift
+	} else {
+		if (shift) {
+			if (size==0) ext=arith ? SXTB(FC_OP1, FC_OP1, 0) : UXTB(FC_OP1, FC_OP1, 0);
+			else ext=arith ? SXTH(FC_OP1, FC_OP1, 0) : UXTH(FC_OP1, FC_OP1, 0);
+			cache_addd( ext );					// sxt/uxt a1, a1
+		}
+		cache_addd( op | IM_S_BIT );					// movs a1, a1, <shift> #count
+	}
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str a1, [lflags.res]
+	gen_hostflags_end(ftype);
+	if (ext) gen_hostflags_seq(start,start,2,ext,op,0);
+	else gen_hostflags_seq(start,start,1,op,0,shift ? 0u : (op | IM_S_BIT));
+}
+
+// CF can be had from lflags when their type is known to be ftype
+static bool gen_known_carry_ok(Bitu ftype) {
+	DrcFlagKind kind;
+	Bitu size;
+	if (!gen_flag_kind(ftype,kind,size)) return false;
+	return kind==DRC_FK_INC || kind==DRC_FK_DEC || gen_flag_cc_ok(kind,size,2);
+}
+
+/* ADC, SBB of dwords: FC_RETOP = FC_OP1 op FC_OP2. CF from the host's flags (from_host, see
+ * gen_hostflags_has_carry) or from lflags of the type known (gen_known_carry_ok). */
+static void gen_hostflags_adc(Bitu ftype,bool from_host,Bitu known) {
+	const uint32_t off=(uint32_t)gen_lflags_near();
+	const uint8_t * const start=cache.pos;
+	const bool adc=(ftype==t_ADCd);
+	int sense=-1;								// as gen_hostflags_carry_sense; -1: CF is in temp1
+	if (from_host) {
+		sense=gen_hostflags_carry_sense(drc_hf_type);
+	} else {
+		DrcFlagKind kind;
+		Bitu size;
+		if (!gen_flag_kind(known,kind,size)) E_Exit("gen_hostflags_adc: type %d",(int)known);
+		if (kind==DRC_FK_INC || kind==DRC_FK_DEC) {			// these left it in reg_flags
+			gen_im_ld(temp1, &reg_flags, 4);			// ldr temp1, [reg_flags]
+			cache_addd( AND_IMM(temp1, temp1, 1, 0) );		// and temp1, temp1, #1
+		} else if (kind==DRC_FK_LOGIC) {
+			cache_addd( MOV_IMM(temp1, 0, 0) );			// mov temp1, #0
+		} else {
+			gen_flags_redo(kind,size==0 ? 24u : (size==1 ? 16u : 0u));
+			sense=gen_flag_add_sense(kind) ? 1 : 0;
+		}
+	}
+	const uint8_t * at=cache.pos;
+	if (sense>=0) gen_cset(temp1,sense ? DRC_CC_CS : DRC_CC_CC);		// temp1 = CF, the host's flags stay
+	if (sense!=(adc ? 1 : 0)) {						// the host's C: CF for adcs, its inverse for sbcs
+		if (adc) cache_addd( CMP_IMM(temp1, 1, 0) );			// cmp temp1, #1
+		else cache_addd( IM_RSBS_IMM0(HOST_lr, temp1) );		// rsbs lr, temp1, #0
+		at=cache.pos;
+	}
+	cache_addd( STR_IMM(FC_OP1, FC_REGS_ADDR, off + offsetof(LazyFlags,var1)) );	// str a1, [lflags.var1]
+	cache_addd( STR_IMM(FC_OP2, FC_REGS_ADDR, off + offsetof(LazyFlags,var2)) );	// str a2, [lflags.var2]
+	cache_addd( STRB_IMM(temp1, FC_REGS_ADDR, off + offsetof(LazyFlags,oldcf)) );	// strb temp1, [lflags.oldcf]
+	const uint32_t op=adc ? IM_ADC_REG(FC_RETOP, FC_OP1, FC_OP2) : IM_SBC_REG(FC_RETOP, FC_OP1, FC_OP2);
+	cache_addd( op | IM_S_BIT );						// adcs/sbcs a1, a1, a2
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str a1, [lflags.res]
+	gen_hostflags_end(ftype);
+	gen_hostflags_seq(start,at,1,op,0,op | IM_S_BIT);
+}
+
+/* INC, DEC: FC_RETOP = FC_OP1 +- 1. They keep CF, which has to be in reg_flags then: it is there
+ * already (known is INC or DEC), comes from the host's flags or from lflags of the type known, or
+ * else load_cf (which returns its argument) puts it there, called when the type at run time is not
+ * unknown, INC or DEC. */
+static void gen_hostflags_incdec(Bitu ftype,Bitu known,uint32_t (DRC_CALL_CONV *load_cf)(uint32_t)) {
+	DrcFlagKind kind,kkind=DRC_FK_SHIFT;
+	Bitu size,ksize=0;
+	if (!gen_flag_kind(ftype,kind,size) || (kind!=DRC_FK_INC && kind!=DRC_FK_DEC)) E_Exit("gen_hostflags_incdec: type %d",(int)ftype);
+	const uint32_t off=(uint32_t)gen_lflags_near();
+	const uint8_t * const start=cache.pos;
+	const uint32_t shift=(size==0) ? 24u : (size==1 ? 16u : 0u);
+	const bool inc=(kind==DRC_FK_INC);
+	const bool known_ok=gen_known_carry_ok(known) && gen_flag_kind(known,kkind,ksize);
+
+	if (known_ok && (kkind==DRC_FK_INC || kkind==DRC_FK_DEC)) {
+		// CF is in reg_flags
+	} else if (known_ok && kkind==DRC_FK_LOGIC) {
+		gen_im_ld(temp1, &reg_flags, 4);				// ldr temp1, [reg_flags]
+		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );			// bic temp1, temp1, #1
+		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, offsetof(CPU_Regs,flags)) );	// str temp1, [reg_flags]
+	} else if (known_ok || gen_hostflags_has_carry()) {
+		bool cf_sense;
+		if (gen_hostflags_has_carry()) {
+			cf_sense=(gen_hostflags_carry_sense(drc_hf_type)==1);
+		} else {
+			gen_flags_redo(kkind,ksize==0 ? 24u : (ksize==1 ? 16u : 0u));
+			cf_sense=gen_flag_add_sense(kkind);
+		}
+		gen_im_ld(temp1, &reg_flags, 4);				// ldr temp1, [reg_flags]
+		cache_addd( BIC_IMM(temp1, temp1, 1, 0) );			// bic temp1, temp1, #1
+		cache_addd( (ORR_IMM(temp1, temp1, 1, 0) & 0x0fffffffu) | ((cf_sense ? DRC_CC_CS : DRC_CC_CC) << 28) );	// orr<cf> temp1, temp1, #1
+		cache_addd( STR_IMM(temp1, FC_REGS_ADDR, offsetof(CPU_Regs,flags)) );	// str temp1, [reg_flags]
+	} else {
+		static_assert(t_UNKNOWN==0 && t_DECd-t_INCb==5,"gen_hostflags_incdec: the types that keep CF in reg_flags");
+		cache_addd( LDR_IMM(temp1, FC_REGS_ADDR, off + offsetof(LazyFlags,type)) );	// ldr temp1, [lflags.type]
+		cache_addd( CMP_IMM(temp1, t_UNKNOWN, 0) );			// cmp temp1, #t_UNKNOWN
+		cache_addd( (SUB_IMM(temp1, temp1, t_INCb, 0) & 0x0fffffffu) | ((uint32_t)DRC_CC_NE << 28) );	// subne temp1, temp1, #t_INCb
+		cache_addd( (CMP_IMM(temp1, t_DECd-t_INCb, 0) & 0x0fffffffu) | ((uint32_t)DRC_CC_NE << 28) );	// cmpne temp1, #(t_DECd-t_INCb)
+		uint8_t * const skip=cache.pos;
+		cache_addd( B_COND(DRC_CC_LS) );				// bls past the call
+		gen_call_function_raw(load_cf);					// a1 stays
+		gen_im_fill(skip);
+	}
+	cache_addd( STR_IMM(FC_OP1, FC_REGS_ADDR, off + offsetof(LazyFlags,var1)) );	// str a1, [lflags.var1]
+	const uint32_t op=inc ? ADD_IMM(FC_RETOP, FC_OP1, 1, 0) : SUB_IMM(FC_RETOP, FC_OP1, 1, 0);
+	if (!shift) {
+		cache_addd( op | IM_S_BIT );					// adds/subs a1, a1, #1
+	} else {
+		cache_addd( MOV_REG_LSL_IMM(temp1, FC_OP1, shift) );		// mov temp1, a1, lsl #shift
+		if (inc) cache_addd( ADD_IMM(temp1, temp1, 1, 32u-shift) | IM_S_BIT );	// adds temp1, temp1, #(1 << shift)
+		else cache_addd( SUB_IMM(temp1, temp1, 1, 32u-shift) | IM_S_BIT );	// subs temp1, temp1, #(1 << shift)
+		cache_addd( MOV_REG_LSR_IMM(FC_RETOP, temp1, shift) );		// mov a1, temp1, lsr #shift
+	}
+	cache_addd( STR_IMM(FC_RETOP, FC_REGS_ADDR, off + offsetof(LazyFlags,res)) );	// str a1, [lflags.res]
+	gen_hostflags_end(ftype);
+	gen_hostflags_seq(start,start,1,op,0,0);
+}
+
+// lflags of the type known give condition cc without a check at run time
+static bool gen_known_cc_ok(unsigned int cc,Bitu known) {
+	DrcFlagKind kind;
+	Bitu size;
+	return gen_flag_kind(known,kind,size) && gen_flag_cc_ok(kind,size,cc);
+}
+
+// FC_RETOP = x86 condition cc (0/1); false, and nothing emitted, when neither the host's flags nor
+// the type known (0 for none) give it
+static bool gen_hostflags_cset(unsigned int cc,Bitu known) {
+	if (gen_hostflags_live()) {
+		const int c=gen_hostflags_cond(cc,drc_hf_type);
+		if (c>=0) {
+			gen_cset(FC_RETOP,(unsigned int)c);
+			return true;
+		}
+	}
+	if (!gen_known_cc_ok(cc,known)) return false;
+	DrcFlagKind kind;
+	Bitu size;
+	gen_flag_kind(known,kind,size);
+	const unsigned int shift=(size==0) ? 24 : (size==1 ? 16 : 0);
+	gen_flags_redo(kind,shift);
+	gen_cset_x86cc(cc,gen_flag_add_sense(kind),shift);
+	return true;
+}
+
+// the same as a branch taken when the condition holds: its position for gen_fill_branch, or 0
+static DRC_PTR_SIZE_IM gen_hostflags_jcc(unsigned int cc,Bitu known) {
+	int c=-1;
+	if (gen_hostflags_live()) c=gen_hostflags_cond(cc,drc_hf_type);
+	if (c<0) {
+		if (!gen_known_cc_ok(cc,known)) return 0;
+		DrcFlagKind kind;
+		Bitu size;
+		gen_flag_kind(known,kind,size);
+		const unsigned int shift=(size==0) ? 24 : (size==1 ? 16 : 0);
+		gen_flags_redo(kind,shift);
+		c=gen_x86cc_to_host(cc,gen_flag_add_sense(kind));
+		if (c<0) {
+			gen_cset_x86cc(cc,gen_flag_add_sense(kind),shift);
+			cache_addd( CMP_IMM(FC_RETOP, 0, 0) );			// cmp a1, #0
+			c=DRC_CC_NE;
+		}
+	}
+	cache_addd( B_COND((unsigned int)c) );					// b<cond> taken
+	return (DRC_PTR_SIZE_IM)cache.pos-4;
+}
 #endif

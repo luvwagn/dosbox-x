@@ -667,12 +667,14 @@ static void dyn_grp2_eb(grp2_types type) {
 	}
 	switch (type) {
 	case grp2_1:
+		if (dyn_shift_const_inline((ShiftOps)decode.modrm.reg,0,1)) break;
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,1);
 		dyn_shift_byte_gencall((ShiftOps)decode.modrm.reg);
 		break;
 	case grp2_imm: {
 		uint8_t imm=decode_fetchb();
 		if (imm) {
+			if (dyn_shift_const_inline((ShiftOps)decode.modrm.reg,0,imm&0x1f)) break;
 			gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,imm&0x1f);
 			dyn_shift_byte_gencall((ShiftOps)decode.modrm.reg);
 		} else return;
@@ -703,6 +705,7 @@ static void dyn_grp2_ev(grp2_types type) {
 	}
 	switch (type) {
 	case grp2_1:
+		if (dyn_shift_const_inline((ShiftOps)decode.modrm.reg,decode.big_op ? 2 : 1,1)) break;
 		gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,1);
 		dyn_shift_word_gencall((ShiftOps)decode.modrm.reg,decode.big_op);
 		break;
@@ -716,6 +719,7 @@ static void dyn_grp2_ev(grp2_types type) {
 		}
 		uint8_t imm=(uint8_t)val;
 		if (imm) {
+			if (dyn_shift_const_inline((ShiftOps)decode.modrm.reg,decode.big_op ? 2 : 1,imm&0x1f)) break;
 			gen_mov_byte_to_reg_low_imm_canuseword(FC_OP2,imm&0x1f);
 			dyn_shift_word_gencall((ShiftOps)decode.modrm.reg,decode.big_op);
 		} else return;
@@ -1148,7 +1152,13 @@ static void dyn_branched_exit(BranchTypes btype,int32_t eip_add) {
 	uint32_t eip_base=decode.code-decode.code_start;
 	dyn_reduce_cycles();
 
-	DRC_PTR_SIZE_IM data;
+	DRC_PTR_SIZE_IM data=0;
+#ifdef DRC_INLINE_HOSTFLAGS
+	data=gen_hostflags_jcc((unsigned int)btype,drc_known_type);
+	if (data) {
+		// on the host's flags, or those of the known type in lflags
+	} else
+#endif
 #ifdef DRC_INLINE_LAZYFLAGS
 	if (drc_lazy_jcc_at!=0 && drc_lazy_jcc_at==decode.op_start) {
 		// directly after the ALU op that set the lazy flags inline: the type is known
