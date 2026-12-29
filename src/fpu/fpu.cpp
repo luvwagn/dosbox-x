@@ -725,6 +725,9 @@ void FPU_FLD1()
     FPU_Reg_80 val;
     val.raw = float80::const1;
     fpu.sw.C1 = 0;
+#ifdef FPU_FAST_DOUBLE_LOADS
+    if (fpu_PushExactDouble(1.0)) return;
+#endif
     fpu_Push(val);
 }
 
@@ -863,6 +866,9 @@ void FPU_FLDZ()
 {
     FPU_Reg_80 val = {};
     fpu.sw.C1 = 0;
+#ifdef FPU_FAST_DOUBLE_LOADS
+    if (fpu_PushExactDouble(0.0)) return;
+#endif
     fpu_Push(val);
 }
 

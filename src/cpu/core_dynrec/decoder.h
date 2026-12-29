@@ -105,7 +105,18 @@ static void dyn_fpu_pre_instruction()
 #endif
 }
 
-#ifdef DRC_DH_FPU
+#ifdef DRC_VFP_FPU
+#include "dyn_fpu_vfp.h"
+#define DYN_FPU_ESC(n,p6)											\
+			if (!enable_fpu) goto let_normal_core_handle_it;		\
+			if (p6 && dyn_fpu_is_p6_instruction(n)) goto let_normal_core_handle_it; \
+			if (dyn_vfp_instruction(n)) break;						\
+			dyn_fpu_pre_instruction();								\
+			dyn_fpu_esc##n();										\
+			dyn_fpu_post_instruction((n << 8) | (decode.modrm.mod << 6) | \
+			                         (decode.modrm.reg << 3) | decode.modrm.rm); \
+			break;
+#elif defined(DRC_DH_FPU)
 #include "dyn_fpu_dh.h"
 #define DYN_FPU_ESC(n,p6)											\
 			if (!enable_fpu) goto let_normal_core_handle_it;		\
@@ -194,6 +205,10 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 	save_info_dynrec[used_save_info_dynrec].type=cycle_check;
 	used_save_info_dynrec++;
 
+#ifdef DRC_VFP_FPU
+	dyn_vfp_block_start();
+#endif
+
 	decode.cycles=0;
 #ifdef DYN_IDLE_SKIP
 	dyn_idle.next=0;
@@ -216,12 +231,18 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		// an opcode adds at most four saved entries (an x87 escape's two checks, its irq and the
 		// page fault check of its helper call)
 		if (used_save_info_dynrec + 5 > 512) break;
+#ifdef DRC_VFP_FPU
+		if (dyn_vfp_full()) break;
+#endif
 		if (started) {
 			const Bitu bytes=(Bitu)(cache.pos-op_pos);
 			if (bytes>op_bytes_max) op_bytes_max=bytes;
 			const Bitu stubs=used_save_info_dynrec-op_stubs;
 			if (stubs>op_stubs_max) op_stubs_max=stubs;
-			const Bitu used=(Bitu)(cache.pos-decode.block->cache.start);
+			Bitu used=(Bitu)(cache.pos-decode.block->cache.start);
+#ifdef DRC_VFP_FPU
+			used+=dyn_vfp_reserve();
+#endif
 			// the opcode after an STI is always decoded: the interrupt it enables waits for it
 			if (!sti_shadow && used+3*op_bytes_max+(used_save_info_dynrec+op_stubs_max+1)*dyn_stub_bytes_max>decode.block->cache.size) break;
 		}
@@ -230,6 +251,9 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 		decode.pf_eip_set=false;
 		decode.insn_cache_pos=cache.pos;
 		decode.insn_save_info=used_save_info_dynrec;
+#ifdef DRC_VFP_FPU
+		dyn_vfp_insn_start();
+#endif
 		sti_shadow=false;
 		op_pos=cache.pos;
 		op_stubs=used_save_info_dynrec;
