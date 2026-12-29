@@ -451,6 +451,11 @@ static unsigned int MEM_ISA_Callout(Bitu &ret,PageHandler* &f,Bitu page) {
     return MEM_Gen_Callout<MEM_TYPE_ISA>(ret,f,page);
 }
 
+/* Where the BIOS is mirrored at the top of memory (MEM_map_ROM_alias_physmem). A device that was mapped over it
+ * and went away again leaves these pages to MEM_SlowPath: Windows 98 does that, and the CPU starts there after a
+ * reset. */
+static Bitu rom_alias_start_page = 1,rom_alias_end_page = 0;
+
 static PageHandler *MEM_SlowPath(Bitu page) {
     PageHandler *f = &unmapped_page_handler;
     unsigned int match = 0;
@@ -488,6 +493,9 @@ static PageHandler *MEM_SlowPath(Bitu page) {
             match = MEM_ISA_Callout(/*&*/ret,/*&*/f,page);
         }
     }
+
+    if (match == 0 && page >= rom_alias_start_page && page <= rom_alias_end_page)
+        f = (PageHandler*)(&rom_page_alias_handler);
 
     /* if nothing matched, assign default handler to MEM handler slot.
      * if one device responded, assign its handler to the MEM handler slot.
@@ -1959,6 +1967,9 @@ bool MEM_map_ROM_alias_physmem(Bitu start,Bitu end) {
 
     for (p=start;p <= end;p++)
         memory.phandlers[p] = &rom_page_alias_handler;
+
+    rom_alias_start_page = start;
+    rom_alias_end_page = end;
 
     MEM_MapChanged(start,end+1-start);
     PAGING_ClearTLB();
