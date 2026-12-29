@@ -783,8 +783,16 @@ void MIXER_MixSingle(Bitu /*val*/) {
     PIC_AddEvent(MIXER_MixSingle,1000.0 / mixer.freq);
 }
 
+#ifdef C_AAR
+bool SB_AarLate(void);
+#endif
+
 static void MIXER_Mix(void) {
     Bitu thr;
+
+#ifdef C_AAR
+    if (AARSDL_AudioReady && aarpc_audio_smooth && SB_AarLate()) return;
+#endif
 
 #ifdef C_SDL2
     SDL_LockAudioDevice(SDL2_AudioDevice);
@@ -838,8 +846,84 @@ static unsigned int MIXER_Ready(void) {
 }
 #endif
 
+#ifdef C_AAR
+static unsigned int aar_fade_in;        /* frames left of the fade after a gap */
+#define AAR_FADE 128u
+
+/* Frames that are thrown away to keep time, or that are missing, must not make
+ * a step in the sound: each is a click. */
+static void MIXER_AarFill(int16_t *out, unsigned int len) {
+    const int64_t vol1 = (int64_t)(mixer.mastervol[0] * (1 << MIXER_VOLSHIFT));
+    const int64_t vol2 = (int64_t)(mixer.mastervol[1] * (1 << MIXER_VOLSHIFT));
+    unsigned int have = mixer.mute ? 0 : MIXER_Ready();
+    unsigned int n = have < len ? have : len;
+    unsigned int drop = 0;
+
+    if (mixer.mute) mixer.work_out = mixer.work_in;
+    if (n) mixer.prebuffer_wait = false;
+
+    /* Too much is waiting, and the ring has no room for it either. */
+    if (have >= len + mixer.blocksize * 2u && AARSDL_AudioRoom() < len * 2u) {
+        const unsigned int rest = have - len;
+        if (rest >= mixer.blocksize * 3u) drop = rest - (unsigned int)mixer.blocksize;
+        else drop = (rest - (unsigned int)mixer.blocksize * 2u) / 50u + 1u;
+        aarpc_audio.dropped += drop;
+        aarpc_audio_event('d', drop);
+    }
+
+    unsigned int at = (unsigned int)mixer.work_out, skip = at + drop;
+    const unsigned int wrap = (unsigned int)mixer.work_wrap;
+    if (skip >= wrap) skip -= wrap;
+    for (unsigned int i = 0; i < n; i++, out += 2) {
+        int32_t l = MIXER_CLIP(((int64_t)mixer.work[at][0] * vol1) >> (MIXER_VOLSHIFT + MIXER_VOLSHIFT));
+        int32_t r = MIXER_CLIP(((int64_t)mixer.work[at][1] * vol2) >> (MIXER_VOLSHIFT + MIXER_VOLSHIFT));
+        if (drop) { /* from the sound before the cut to the one after it */
+            const int32_t l2 = MIXER_CLIP(((int64_t)mixer.work[skip][0] * vol1) >> (MIXER_VOLSHIFT + MIXER_VOLSHIFT));
+            const int32_t r2 = MIXER_CLIP(((int64_t)mixer.work[skip][1] * vol2) >> (MIXER_VOLSHIFT + MIXER_VOLSHIFT));
+            l += (l2 - l) * (int32_t)(i + 1u) / (int32_t)n;
+            r += (r2 - r) * (int32_t)(i + 1u) / (int32_t)n;
+            if (++skip >= wrap) skip = 0;
+        }
+        if (aar_fade_in) {
+            const int32_t f = (int32_t)(AAR_FADE - aar_fade_in--);
+            l = l * f / (int32_t)AAR_FADE;
+            r = r * f / (int32_t)AAR_FADE;
+        }
+        out[0] = (int16_t)l;
+        out[1] = (int16_t)r;
+        if (++at >= wrap) at = 0;
+    }
+    mixer.work_out = drop ? skip : at;
+    if (n) {
+        mixer.last_dac[0] = out[-2];
+        mixer.last_dac[1] = out[-1];
+    }
+
+    aarpc_audio.frames += len;
+    if (n < len) {
+        aarpc_audio.gap_frames += len - n;
+        if (!mixer.prebuffer_wait) {
+            aarpc_audio.gaps++;
+            aarpc_audio_event('g', len - n);
+        }
+        mixer.prebuffer_wait = true;
+        aar_fade_in = AAR_FADE;
+        for (; n < len; n++, out += 2) { /* down to silence */
+            out[0] = mixer.last_dac[0] = (int16_t)(mixer.last_dac[0] * 31 / 32);
+            out[1] = mixer.last_dac[1] = (int16_t)(mixer.last_dac[1] * 31 / 32);
+        }
+    }
+}
+#endif
+
 static void SDLCALL MIXER_CallBack(void * userdata, Uint8 *stream, int len) {
     (void)userdata;//UNUSED
+#ifdef C_AAR
+    if (AARSDL_AudioReady && aarpc_audio_smooth) {
+        MIXER_AarFill((int16_t *)stream, (unsigned int)len / MIXER_SSIZE);
+        return;
+    }
+#endif
     int32_t volscale1 = (int32_t)(mixer.mastervol[0] * (1 << MIXER_VOLSHIFT));
     int32_t volscale2 = (int32_t)(mixer.mastervol[1] * (1 << MIXER_VOLSHIFT));
     Bitu need = (Bitu)len/MIXER_SSIZE;
@@ -885,7 +969,10 @@ static void SDLCALL MIXER_CallBack(void * userdata, Uint8 *stream, int len) {
 #ifdef C_AAR
     aarpc_audio.frames += (unsigned int)len / MIXER_SSIZE;
     aarpc_audio.gap_frames += need;
-    if (need > 0 && !mixer.prebuffer_wait) aarpc_audio.gaps++;
+    if (need > 0 && !mixer.prebuffer_wait) {
+        aarpc_audio.gaps++;
+        aarpc_audio_event('g', (unsigned int)need);
+    }
 #endif
     if (need > 0)
         mixer.prebuffer_wait = true;
@@ -910,6 +997,7 @@ static void SDLCALL MIXER_CallBack(void * userdata, Uint8 *stream, int len) {
 
 #ifdef C_AAR
         aarpc_audio.dropped += drop;
+        aarpc_audio_event('d', drop);
 #endif
         while (drop > 0) {
             mixer.work_out++;

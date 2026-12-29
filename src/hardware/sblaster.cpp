@@ -79,6 +79,9 @@
 #include "inout.h"
 #include "logging.h"
 #include "mixer.h"
+#ifdef C_AAR
+#include "aar_sched.h"
+#endif
 #include "dma.h"
 #include "pic.h"
 #include "bios.h"
@@ -4129,6 +4132,93 @@ std::string GetSBhdma() {
 	const size_t ci = 0;
 	return sb[ci].hw.dma16==0xff?"None":std::to_string((int)sb[ci].hw.dma16);
 }
+
+#ifdef C_AAR
+/* Is the guest late with the next piece of sound? A driver that plays without
+ * an end (auto-init DMA) refills the piece that was just played, and has until
+ * the card comes round to it again: 62 ms in Windows 98. When the guest is
+ * busy it can miss that, and the card plays old sound again. The mixer then
+ * waits for the driver: it stands still a few guest ms, which the audio ring
+ * covers. Asked by MIXER_Mix() once per ms, before it takes sound from the card.
+ *
+ * Late means: the piece holds exactly what it held when it was last played.
+ * Only believed after four pieces in a row that did change, so a program that
+ * loops a sound is left alone, and for at most SB_LATE_MAX ms at a time. */
+#define SB_LATE_MAX 120u
+#define SB_PIECES 16u
+
+bool SB_AarLate(void) {
+	static uint64_t was[SB_PIECES];     /* what was in each piece when it was last played */
+	static uint32_t was_base, was_size, was_total;
+	static uint32_t next_seen = ~0u;    /* the piece last looked at */
+	static unsigned int fresh, waited;  /* pieces in a row that had changed; ms waited for this one */
+	static bool filling;                /* it has changed just now: give the driver one ms more */
+	SB_INFO &c = sb[0];
+
+	if (c.mode != MODE_DMA || c.dma.recording || !c.dma.autoinit || c.dma_dac_mode || c.dma.chan == NULL ||
+	    c.dma.chan->masked || !c.dma.chan->autoinit || !c.dma.chan->increment ||
+	    (c.dma.mode != DSP_DMA_8 && c.dma.mode != DSP_DMA_16)) {
+		fresh = 0;
+		return false;
+	}
+	/* look when less than 2 ms are left of the piece that plays now */
+	if ((uint64_t)c.dma.left * 1000u >= (uint64_t)c.dma.rate * 2u) {
+		next_seen = ~0u;
+		return false;
+	}
+	const DmaChannel &d = *c.dma.chan;
+	const uint32_t size = (uint32_t)d.basecnt + 1u, total = (uint32_t)c.dma.total;
+	if (total < 64u || size % total != 0 || size / total < 2u || size / total > SB_PIECES) {
+		fresh = 0;
+		return false;
+	}
+	const uint32_t base = d.pagebase + ((uint32_t)d.baseaddr << d.DMA16);
+	if (base != was_base || size != was_size || total != was_total) {
+		was_base = base;
+		was_size = size;
+		was_total = total;
+		fresh = 0;
+		memset(was, 0, sizeof(was));
+	}
+	const uint32_t at = size - ((uint32_t)d.currcnt + 1u) + (uint32_t)c.dma.left; /* where the next piece begins */
+	const uint32_t piece = (at / total) % (size / total);
+	if (piece == next_seen) return false; /* settled already */
+
+	uint64_t h = 14695981039346656037ull;
+	const uint32_t bytes = (total << d.DMA16) & ~3u;
+	const PhysPt from = (PhysPt)(base + ((piece * total) << d.DMA16));
+	const uint32_t first = phys_readd(from);
+	bool silent = true;
+	for (uint32_t i = 0; i < bytes; i += 4) {
+		const uint32_t v = phys_readd(from + i);
+		if (v != first) silent = false;
+		h = (h ^ v) * 1099511628211ull;
+	}
+	const bool same = h == was[piece];
+	if (silent) {
+		fresh = 0;
+	}
+	else if (same && fresh >= 4u && waited < SB_LATE_MAX) {
+		waited++;
+		filling = true;
+		return true;
+	}
+	else if (!same && filling) {
+		waited++;
+		filling = false;
+		return true;
+	}
+	else {
+		fresh = same ? 0 : fresh + 1u;
+	}
+	if (waited) aarpc_audio_event('w', waited);
+	waited = 0;
+	filling = false;
+	was[piece] = h;
+	next_seen = piece;
+	return false;
+}
+#endif
 
 static void DSP_DMA_CallBack(DmaChannel * chan, DMAEvent event) {
 	const size_t ci = chan->userData;

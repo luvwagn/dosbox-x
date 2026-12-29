@@ -813,7 +813,7 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
 #ifdef C_AAR
     if (aarpc_sched.mode != 0) {
         aar_sched_adjust();
-        aar_sched_cycles(aar_behind == 0 ? aar_full : aar_behind < 100 ? aar_full / 2 : aar_full / 3);
+        aar_sched_cycles(aar_behind == 0 ? aar_full : aar_full * aarpc_catch[aar_behind < 100 ? 0 : 1] / 100);
         return;
     }
 #endif
