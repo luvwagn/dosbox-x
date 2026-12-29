@@ -631,6 +631,25 @@ static struct {
     int64_t s_cycles, s_removed;       /* the same since the last sleep, for the counters */
 } aar_win;
 
+/* Mode 2: guest time that is late is not dropped but made up for, up to AAR_BEHIND_MAX ms. A slow
+ * host is late all the time while the guest reads its disk: 200 to 350 ms in each second of a Windows
+ * start on a ZZ9000. Dropped, that is as much silence in what the guest plays, and a clock that
+ * falls behind. Until the guest has caught up its milliseconds get fewer cycles, so it does the
+ * same work in the same real time. The audio ring must hold more than this limit. */
+#define AAR_BEHIND_MAX 200u
+static uint32_t aar_behind;            /* emulated ms still to be made up for, without the ones being run */
+static cpu_cycles_count_t aar_full;    /* cycles in a ms at full speed */
+static cpu_cycles_count_t aar_set;     /* what CPU_CycleMax was set to last */
+
+static void aar_sched_cycles(cpu_cycles_count_t c) {
+    if (c < CPU_CYCLES_LOWER_LIMIT) c = CPU_CYCLES_LOWER_LIMIT;
+    if (c != CPU_CycleMax) {
+        RDTSC_rebase();
+        CPU_CycleMax = c;
+    }
+    aar_set = c;
+}
+
 static void aar_sched_ran(uint32_t ticks) {
     const int64_t removed = CPU_HaltedCycles;
     CPU_HaltedCycles = 0;
@@ -664,19 +683,18 @@ static void aar_sched_adjust(void) {
         if (idle < 0) idle = 0;
         if (idle > 1) idle = 1;
         double f = 0.98 * (1.0 - idle) / load;
+        /* the milliseconds measured may have had fewer cycles than aar_full */
+        f *= (double)aar_win.cycles / (double)aar_win.ticks / (double)aar_full;
         /* mostly idle: the time goes to other things than the cycles, so go down only if it is too much */
         if (f < 1.0 && idle > 0.25) f = load > 0.98 ? 0.98 / load : 1.0;
         if (f > 2.0) f = 2.0;
         if (f < 0.5) f = 0.5;
         if (f < 0.75) aarpc_sched.cuts++;
-        double cmax = (double)CPU_CycleMax * f;
+        double cmax = (double)aar_full * f;
         if (cmax < (double)CPU_CyclesFloor()) cmax = (double)CPU_CyclesFloor();
         const double top = CPU_CycleLimit > 0 ? (double)CPU_CycleLimit : 2000000.0;
         if (cmax > top) cmax = top;
-        if (f < 0.98 || f > 1.02) {
-            RDTSC_rebase();
-            CPU_CycleMax = (cpu_cycles_count_t)cmax;
-        }
+        if (f < 0.98 || f > 1.02) aar_full = (cpu_cycles_count_t)cmax;
     }
     CPU_IODelayRemoved = 0;
     ticksDone = 0;
@@ -699,20 +717,27 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
         ticksAdded = 0;
         ticksDone = 0;
         ticksScheduled = 0;
+#ifdef C_AAR
+        aar_behind = 0;
+#endif
         return;
     }
     uint32_t ticksNew = GetTicks();
     ticksScheduled += ticksAdded;
 #ifdef C_AAR
     aar_sched_ran(ticksAdded);
-#endif
-
-    if (ticksNew <= ticksLast) { //lower should not be possible, only equal.
+    if (CPU_CycleMax != aar_set) aar_full = CPU_CycleMax; /* set by the user or the guest's mode */
+    const bool aar_catch_up = aarpc_sched.mode == 2 && CPU_CycleAutoAdjust && !CPU_SkipCycleAutoAdjust && emulator_speed == 100u;
+    if (!aar_catch_up) aar_behind = 0;
+    if (ticksNew <= ticksLast && aar_behind == 0) {
+#else
+    if (ticksNew <= ticksLast) {
+#endif //lower should not be possible, only equal.
         ticksAdded = 0;
 
 #ifdef C_AAR
         const uint64_t aar_slept = aar_time_us();
-        if (aarpc_sched.mode == 1) {
+        if (aarpc_sched.mode != 0) {
             wrap_delay(1);
             aar_sched_slept(aar_time_us() - aar_slept);
             return;
@@ -748,8 +773,8 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
         return;
     }
 
-    //ticksNew > ticksLast
-    ticksRemain = ticksNew - ticksLast;
+    //ticksNew > ticksLast (or the same, with time to make up for)
+    ticksRemain = ticksNew > ticksLast ? ticksNew - ticksLast : 0;
 
     if (emulator_speed != 100u) {
         ticksRemain *= emulator_speed;
@@ -763,6 +788,17 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
 
     ticksLast = ticksNew;
     ticksDone += (int32_t)ticksRemain;
+#ifdef C_AAR
+    if (aar_catch_up) {
+        aar_behind += ticksRemain;
+        if (aar_behind > AAR_BEHIND_MAX) {
+            aarpc_sched.lost_ms += aar_behind - AAR_BEHIND_MAX;
+            aar_behind = AAR_BEHIND_MAX;
+        }
+        ticksRemain = aar_behind > 20 ? 20 : aar_behind;
+        aar_behind -= ticksRemain;
+    }
+#endif
     if (ticksRemain > 20) {
 #ifdef C_AAR
         aarpc_sched.lost_ms += ticksRemain - 20;
@@ -775,8 +811,9 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
     if (!CPU_CycleAutoAdjust || CPU_SkipCycleAutoAdjust)
         return;
 #ifdef C_AAR
-    if (aarpc_sched.mode == 1) {
+    if (aarpc_sched.mode != 0) {
         aar_sched_adjust();
+        aar_sched_cycles(aar_behind == 0 ? aar_full : aar_behind < 100 ? aar_full / 2 : aar_full / 3);
         return;
     }
 #endif

@@ -62,6 +62,7 @@
 #include "midi.h"
 
 #ifdef C_AAR
+#include "SDL_aar.h"
 #include "aar_sched.h" /* dosbox-x-aar platform glue: -aarstats */
 #endif
 
@@ -825,6 +826,18 @@ static void MIXER_Mix(void) {
     MIXER_FillUp();
 }
 
+#ifdef C_AAR
+/* Frames of the guest's own sound that MIXER_CallBack could give now. */
+static unsigned int MIXER_Ready(void) {
+    if (mixer.mute) return MIXER_BUFSIZE;
+    int remains = (int)mixer.work_in - (int)mixer.work_out;
+    if (remains < 0) remains += (int)mixer.work_wrap;
+    if (remains < 0) remains = 0;
+    if (mixer.prebuffer_wait && (unsigned int)remains < mixer.prebuffer_samples) return 0;
+    return (unsigned int)remains;
+}
+#endif
+
 static void SDLCALL MIXER_CallBack(void * userdata, Uint8 *stream, int len) {
     (void)userdata;//UNUSED
     int32_t volscale1 = (int32_t)(mixer.mastervol[0] * (1 << MIXER_VOLSHIFT));
@@ -1237,6 +1250,9 @@ void MIXER_Init() {
         TIMER_AddTickHandler(MIXER_Mix);
         if (mixer.sampleaccurate) PIC_AddEvent(MIXER_MixSingle,1000.0 / mixer.freq);
 #ifdef C_SDL2
+#ifdef C_AAR
+        if (aarpc_sched.mode == 2) AARSDL_AudioReady = MIXER_Ready;
+#endif
         SDL_PauseAudioDevice(SDL2_AudioDevice, 0);
 #else
         SDL_PauseAudio(0);
