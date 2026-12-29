@@ -4363,6 +4363,15 @@ void VGA_WriteBiosLogoPalette(unsigned int start,unsigned int count,unsigned cha
 	}
 }
 
+#ifdef C_AAR
+/* Indexed output draws VGA modes at 8 bpp too, and there the DAC code repeats the 16 colors of the
+ * mode through all 256 entries: keep it off the logo's last 64 while the logo is on the screen.
+ * The next mode set after it gives them back. */
+bool VGA_BIOSLogoOwnsColor(Bitu index) {
+	return index >= 0xC0 && BIOSlogo.visible && vga.draw.bpp == 8;
+}
+#endif
+
 void VGA_FreeBiosLogo(void) {
 	BIOSlogo.free();
 }
@@ -9220,6 +9229,12 @@ void VGA_SetupDrawing(Bitu /*val*/) {
 #endif
 		if (!vga.draw.vga_override)
 			RENDER_SetSize(width,height,bpp,(float)fps,screenratio);
+
+#ifdef C_AAR
+		/* before VGA_VerticalTimer starts the first frame of the mode: it may be the only one
+		 * that is shown, as later ones have the same pixels */
+		if (BIOSlogo.visible) VGA_BIOSLogoUpdatePalette();
+#endif
 
 		if (fps_changed) {
 			vga_mode_time_base = PIC_GetCurrentEventTime();

@@ -124,6 +124,10 @@ static void ATI_TTL_Color(Bitu src,uint8_t &r,uint8_t &g,uint8_t &b) {
     }
 }
 
+#ifdef C_AAR
+bool VGA_BIOSLogoOwnsColor(Bitu index);
+#endif
+
 static void VGA_DAC_SendColor( Bitu index, Bitu src ) {
     const uint8_t dacshift = vga_8bit_dac ? 0u : 2u;
     const uint8_t dacshl = dacshift;
@@ -165,6 +169,9 @@ static void VGA_DAC_SendColor( Bitu index, Bitu src ) {
             vga.dac.xlat32[index] = (uint32_t)(blue << 16U) | (uint32_t)(green << 8U) | (uint32_t)(red << 0U);
     }
 
+#ifdef C_AAR
+    if (VGA_BIOSLogoOwnsColor(index)) return;
+#endif
     RENDER_SetPal( (uint8_t)index, red, green, blue );
 }
 

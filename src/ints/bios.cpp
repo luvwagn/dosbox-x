@@ -12607,6 +12607,10 @@ startfunction:
 
         BIOS_Int10RightJustifiedPrint(x,y,msg);
 
+#if C_AAR
+        int credit_y = 11;  // the row for the credits: below the text box, or below the logo (set there)
+#endif
+
 #if C_LIBPNG /* the BIOS logo is a PNG: without libpng, no logo */
         {
             png_bytep rows[1];
@@ -12757,6 +12761,9 @@ startfunction:
                             VGA_WriteBiosLogoBMP(y,row,png_width);
                         }
                         VGA_ShowBIOSLogo();
+#if C_AAR
+                        credit_y = logo_y + (int)((png_height + rowheight - 1) / rowheight) + 1;
+#endif
                     }
 
                     delete[] row;
@@ -12799,6 +12806,21 @@ startfunction:
             reg_edx = edx;
             CALLBACK_RunRealInt(0x10);
         }
+
+#if C_AAR
+        {
+            /* Credits of the AAR port, centered below the logo. "\n" puts the cursor at the start of the next row. */
+            static const char *const credits[] = { "AAR by MiDWaN", "AAR DosBox-X by Brian King" };
+            for (const char *line : credits) {
+                const int cx = logo_x + (28 - (int)strlen(line)) / 2;
+                int cy = credit_y++ - 1;
+                BIOS_Int10RightJustifiedPrint(cx,cy,"\n");
+                BIOS_Int10RightJustifiedPrint(cx,cy,line);
+            }
+            int cy = y - 1;
+            BIOS_Int10RightJustifiedPrint(x,cy,"\n"); /* back to the messages on the left */
+        }
+#endif
 
         {
             uint64_t sz = (uint64_t)MEM_TotalPages() * (uint64_t)4096;
