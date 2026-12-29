@@ -50,6 +50,12 @@
 // holds &paging.tlb.read[0] (ARMv7: the inline memory accesses, gen_mem_inline)
 #define DRC_TLB_READ HOST_v6
 
+/* x87 instructions in VFP registers (dyn_fpu_vfp.h), when the common FPU code computes on host
+ * doubles and the host has a double precision VFP: the stack registers are kept in d8-d15 */
+#if C_TARGETCPU == ARMV7LE && C_FPU && !defined(HAS_LONG_DOUBLE) && defined(__ARM_FP) && (__ARM_FP & 8) && defined(__ARM_PCS_VFP)
+#define DRC_VFP_FPU
+#endif
+
 // temporary register for LEA
 #define TEMP_REG_DRC HOST_v2
 
@@ -935,6 +941,9 @@ static void gen_run_code(void) {
 	// v6 (r9) holds the TLB for the inline memory accesses (gen_mem_inline); a4 is
 	// pushed with it to keep sp 8-byte aligned
 	cache_addd(0xe92d4ff8);			// stmfd sp!, {a4,v1-v8,lr}
+#ifdef DRC_VFP_FPU
+	cache_addd(0xed2d8b10);			// vpush {d8-d15}
+#endif
 	cache_addd( MOVW(DRC_TLB_READ, ((uint32_t)&paging.tlb.read[0]) & 0xffff) );      // movw r9, #(&paging.tlb.read & 0xffff)
 	cache_addd( MOVT(DRC_TLB_READ, ((uint32_t)&paging.tlb.read[0]) >> 16) );      // movt r9, #(&paging.tlb.read >> 16)
 
@@ -986,6 +995,9 @@ static void gen_run_code(void) {
 // return from a function
 static void gen_return_function(void) {
 #if C_TARGETCPU == ARMV7LE
+#ifdef DRC_VFP_FPU
+	cache_addd(0xecbd8b10);			// vpop {d8-d15}
+#endif
 	cache_addd(0xe8bd8ff8);			// ldmfd sp!, {a4,v1-v8,pc}
 #else
 	cache_addd(0xe8bd8df0);			// ldmfd sp!, {v1-v5,v7,v8,pc}

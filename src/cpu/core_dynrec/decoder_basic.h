@@ -534,8 +534,19 @@ static void INLINE dyn_get_modrm(void) {
 
 
 
-// adjust CPU_Cycles value
+#ifdef DRC_VFP_FPU
+static void dyn_vfp_finish(void);		// dyn_fpu_vfp.h
+static void dyn_vfp_insn_drop(void);
+static void dyn_vfp_fill_stubs(void);
+static Bitu dyn_vfp_exit(Bitu i);
+static void dyn_vfp_init(void);
+#endif
+
+// adjust CPU_Cycles value; every way out of a block goes through this
 static void dyn_reduce_cycles(void) {
+#ifdef DRC_VFP_FPU
+	dyn_vfp_finish();
+#endif
 	if (!decode.cycles) decode.cycles++;
 	gen_sub_direct_word(&CPU_Cycles,(uint32_t)decode.cycles,true);
 }
@@ -800,6 +811,9 @@ static void dh_fpu_init_stubs(void);
 /* the dispatch stub and the host FPU stubs in the link block page, after the link and run
  * code (cache_init/reset) */
 static void dyn_dispatch_init(void) {
+#ifdef DRC_VFP_FPU
+	dyn_vfp_init();
+#endif
 #ifdef DRC_DISPATCH
 	cache.pos=&cache_code_link_blocks[512];
 	gen_dispatch_init();
@@ -857,9 +871,15 @@ static Bitu dyn_stub_bytes_max=64;
 // fill in code at the end of the block that contains rarely-executed code
 // which is executed conditionally (like exceptions)
 static void dyn_fill_blocks(void) {
+#ifdef DRC_VFP_FPU
+	dyn_vfp_fill_stubs();
+#endif
 	for (Bitu sct=0; sct<used_save_info_dynrec; sct++) {
-		const uint8_t* const stub_start=cache.pos;
+		const uint8_t* stub_start=cache.pos;
 		gen_fill_branch_long(save_info_dynrec[sct].branch_pos);
+#ifdef DRC_VFP_FPU
+		stub_start+=dyn_vfp_exit(sct);		// dyn_vfp_reserve counts these
+#endif
 		switch (save_info_dynrec[sct].type) {
 			case db_exception:
 				// code for exception handling, load cycles and call DynRunException
@@ -2021,6 +2041,9 @@ static void AcquireFlags(Bitu flags_mask) {
 static void dyn_pf_drop_insn(void) {
 	cache.pos=decode.insn_cache_pos;
 	used_save_info_dynrec=decode.insn_save_info;
+#ifdef DRC_VFP_FPU
+	dyn_vfp_insn_drop();
+#endif
 	decode.block->link[0].site=nullptr;
 	decode.block->link[1].site=nullptr;
 	InitFlagsOptimization();

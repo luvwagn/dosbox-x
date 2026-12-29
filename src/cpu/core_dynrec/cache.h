@@ -69,6 +69,7 @@ public:
 		uint8_t * site;			// the patchable jump of this exit (DRC_LINK_PATCH), or nullptr
 	} link[2];	// maximum two links (conditional jumps)
 	CacheBlockDynRec * crossblock;
+	uint16_t vfp_first;			// offset of the block's first x87 instruction (dyn_fpu_vfp.h)
 	uint32_t dispatch_slot;		// 1 + the dispatch table entry last made for this block, or 0
 };
 

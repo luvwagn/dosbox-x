@@ -2652,6 +2652,9 @@
     <ClInclude Include="..\src\cpu\core_dynrec\dyn_fpu.h">
       <Filter>Sources\cpu\core_dynrec</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\cpu\core_dynrec\dyn_fpu_vfp.h">
+      <Filter>Sources\cpu\core_dynrec</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\cpu\core_dynrec\operators.h">
       <Filter>Sources\cpu\core_dynrec</Filter>
     </ClInclude>

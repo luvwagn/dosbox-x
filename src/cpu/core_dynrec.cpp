@@ -375,6 +375,9 @@ run_block:
 		// now we're ready to run the dynamic code block
 //		BlockReturnDynRec ret=((BlockReturnDynRec (*)(void))(block->cache.start))();
 		BlockReturnDynRec ret=core_dynrec.runcode(block->cache.xstart);
+#ifdef DRC_VFP_FPU
+		dyn_vfp_after_run();
+#endif
 
         if (sizeof(CPU_Cycles) > 4) {
             // HACK: All dynrec cores for each processor assume CPU_Cycles is 32-bit wide.
