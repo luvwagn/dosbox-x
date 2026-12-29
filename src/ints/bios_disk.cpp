@@ -1574,6 +1574,20 @@ Int13Status imageDisk::Write_AbsoluteSector(uint32_t sectnum, const void *data) 
 
 }
 
+Int13Status imageDisk::Write_AbsoluteSectors(uint32_t sectnum, unsigned int count, const void *data) {
+    const uint64_t bytenum = (uint64_t)sectnum * sector_size;
+    const uint64_t bytes = (uint64_t)count * sector_size;
+    if (class_id == ID_BASE && !ffdd && diskimg != NULL && count > 1 && bytenum + bytes <= image_length) {
+        fseeko64(diskimg,(fseek_ofs_t)(bytenum + image_base),SEEK_SET);
+        return fwrite(data,1,(size_t)bytes,diskimg) == (size_t)bytes ? Int13Status::NoError : Int13Status::ControllerFailure;
+    }
+    for (unsigned int i=0;i < count;i++) {
+        const Int13Status r = Write_AbsoluteSector(sectnum + i,(const uint8_t*)data + (size_t)i * sector_size);
+        if (r != Int13Status::NoError) return r;
+    }
+    return Int13Status::NoError;
+}
+
 void imageDisk::Set_Reserved_Cylinders(Bitu resCyl) {
     reserved_cylinders = resCyl;
 }

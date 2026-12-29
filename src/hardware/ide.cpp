@@ -551,6 +551,11 @@ public:
     /* transfer modes */
     int pio_mode = 4,mwdma_sel = -1,udma_sel = -1;
     double dma_mb_per_s() const;
+    std::vector<uint8_t> join_buf;      /* sectors of the write command in progress, not written yet */
+    uint64_t join_lba = 0;
+    unsigned int join_n = 0;
+    uint64_t join_flush(imageDisk *disk);
+    void join_abandon();
     /* TCQ (queue depth 1, the device does not release the bus) */
     bool rel_irq_en = false,serv_irq_en = false;
     uint8_t queue_tag = 0;
@@ -3175,6 +3180,28 @@ void IDEATADevice::read_block() {
     data_phase_ready();
 }
 
+/* write the collected sectors of a write command. Returns the first sector that could not be written, or ~0 */
+uint64_t IDEATADevice::join_flush(imageDisk *disk) {
+    const unsigned int n = join_n;
+    join_n = 0;
+    if (n == 0) return ~(uint64_t)0;
+    if (disk->Write_AbsoluteSectors((uint32_t)join_lba,n,join_buf.data()) == Int13Status::NoError) return ~(uint64_t)0;
+    /* one by one, to find the one that fails */
+    for (unsigned int i=0;i < n;i++) {
+        if (disk->Write_AbsoluteSector((uint32_t)(join_lba + i),join_buf.data() + (size_t)i * 512u) != Int13Status::NoError)
+            return join_lba + i;
+    }
+    return ~(uint64_t)0;
+}
+
+/* the command in progress ends early (reset, a new command): what the drive has accepted is written */
+void IDEATADevice::join_abandon() {
+    if (join_n == 0) return;
+    imageDisk *disk = getBIOSdisk();
+    if (disk != NULL) join_flush(disk);
+    join_n = 0;
+}
+
 /* the host has written cur_block sectors into the sector buffer: write them to cur_lba */
 void IDEATADevice::write_block() {
     const unsigned int fl = sector_cmd_flags(command);
@@ -3185,18 +3212,27 @@ void IDEATADevice::write_block() {
     }
     if (stream_timeout()) return;
 
-    for (unsigned int i=0;i < cur_block;i++) {
-        if (cur_lba + i >= LBA) {
-            cur_lba += i;
-            cur_count -= i;
-            sector_error(0x10/*IDNF*/);
-            return;
-        }
-        if (disk->Write_AbsoluteSector((uint32_t)(cur_lba + i),sector + (i * 512u)) != Int13Status::NoError) {
-            cur_lba += i;
-            cur_count -= i;
-            update_address_registers(cur_lba);
-            log_error(0x10);
+    /* sectors past the end of the disk: the ones before them are written, then the command fails */
+    unsigned int good = cur_block;
+    if (cur_lba >= LBA) good = 0;
+    else if (cur_lba + good > LBA) good = (unsigned int)(LBA - cur_lba);
+
+    /* collect the command's blocks and write them together: before the command completes, at 64KB, and
+     * at once where every block counts (WRITE LONG, streams) */
+    if (join_n == 0) join_lba = cur_lba;
+    if (join_buf.size() < (size_t)(join_n + good) * 512u) join_buf.resize((size_t)(join_n + good) * 512u);
+    if (good != 0) memcpy(join_buf.data() + (size_t)join_n * 512u,sector,(size_t)good * 512u);
+    join_n += good;
+    if (good < cur_block || cur_count <= cur_block || join_n >= 128u || (fl & (ATAC_LONG|ATAC_STREAM|ATAC_QUEUED))) {
+        const uint64_t bad = join_flush(disk);
+        if (bad != ~(uint64_t)0 || good < cur_block) {
+            const uint64_t at = bad != ~(uint64_t)0 ? bad : cur_lba + good;
+            cur_count = cur_count + cur_lba - at;
+            cur_lba = at;
+            if (bad != ~(uint64_t)0) {
+                update_address_registers(cur_lba);
+                log_error(0x10);
+            }
             sector_error(0x10/*IDNF*/);
             return;
         }
@@ -3400,6 +3436,7 @@ void IDEATADevice::delayed_command() {
 }
 
 void IDEATADevice::host_reset_complete() {
+    join_abandon();
     IDEDevice::host_reset_complete();
     /* a reset wakes the device from sleep, the disk stays stopped until it is accessed */
     if (power == PWR_SLEEP) power = PWR_STANDBY;
@@ -8345,6 +8382,7 @@ void IDEATADevice::start_sector_command(unsigned int fl,double now,double overhe
         if (cctl != 0) stream_deadline = now + (double)cctl;
     }
 
+    join_abandon();
     progress_count = 0;
     cur_block = block_count();
     if (fl & (ATAC_READ|ATAC_VERIFY)) {
@@ -8953,6 +8991,7 @@ bool IDEATADevice::feature_command(uint8_t cmd,double now,double overhead) {
 }
 
 void IDEATADevice::writecommand(uint8_t cmd) {
+    join_abandon(); /* before the check: it may end the write in progress */
     if (!command_interruption_ok(cmd))
         return;
 

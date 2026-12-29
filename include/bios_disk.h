@@ -122,6 +122,8 @@ class imageDisk {
 		virtual Int13Status Write_Sector(uint32_t head,uint32_t cylinder,uint32_t sector,const void * data,unsigned int req_sector_size=0);
 		virtual Int13Status Read_AbsoluteSector(uint32_t sectnum, void * data);
 		virtual Int13Status Write_AbsoluteSector(uint32_t sectnum, const void * data);
+		/* count sectors in a row; one access for a plain image file. Stops at the first error */
+		Int13Status Write_AbsoluteSectors(uint32_t sectnum, unsigned int count, const void * data);
 
 		/* Floppy controller level access to a physical track: the sectors on it in the order they pass
 		 * under the head starting at the index hole, and their data fields by position in that list.
