@@ -98,8 +98,8 @@ class SlirpEthernetConnection : public EthernetConnection {
 		SlirpCb slirp_callbacks = { nullptr }; /*!< Callbacks used by libslirp */
 		std::list<struct slirp_timer*> timers; /*!< Stored timers */
 #ifdef C_AAR
-		uint32_t last_poll = 0;    /*!< When the host was asked last (ms), 0: ask now */
-		uint32_t last_traffic = 0; /*!< When the last packet went either way (ms) */
+		uint64_t next_poll = 0;    /*!< When the host may be asked again (us) */
+		uint64_t last_traffic = 0; /*!< When the last packet went either way (us) */
 #endif
 
 		/** The GetPacket callback

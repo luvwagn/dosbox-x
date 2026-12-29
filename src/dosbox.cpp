@@ -657,7 +657,7 @@ static void aar_sched_adjust(void) {
     const uint64_t passed = now - aar_win.start_us;
     if (aar_win.ticks < 40 && passed < 60000) return;
     if (aar_win.ticks > 0 && aar_win.cycles > 0 && passed < 2000000) {
-        const uint64_t away = aar_win.slept_us + (aarpc_block_us - aar_win.block_us);
+        const uint64_t away = aar_win.slept_us + (aarpc_block_us + aarpc_net.us - aar_win.block_us);
         const double busy = passed > away ? (double)(passed - away) : 1.0;
         const double load = busy / ((double)aar_win.ticks * 1000.0) * 100.0 / (double)CPU_CyclePercUsed * 1.1;
         double idle = (double)aar_win.removed / (double)aar_win.cycles;
@@ -682,7 +682,7 @@ static void aar_sched_adjust(void) {
     ticksDone = 0;
     ticksScheduled = 0;
     aar_win.start_us = now;
-    aar_win.block_us = aarpc_block_us;
+    aar_win.block_us = aarpc_block_us + aarpc_net.us;
     aar_win.slept_us = 0;
     aar_win.ticks = aar_win.cycles = aar_win.removed = 0;
 }
