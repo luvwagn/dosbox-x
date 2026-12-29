@@ -9546,6 +9546,30 @@ static Bitu ide_altio_r(Bitu port,Bitu iolen) {
     return ~(0UL);
 }
 
+bool IDE_PIODataPort(Bitu port) {
+    if ((port & 7u) != 0 || IS_PC98_ARCH) return false;
+    const IDEController *ide = match_ide_controller(port);
+    return ide != NULL && ide->base_io == port;
+}
+
+/* REP INS/OUTS on the data port of a hard disk: see StrIdeRun in core_normal/string.h */
+uint32_t IDE_PIOBlock(Bitu port,bool to_mem,HostPt p,uint32_t n,unsigned int size) {
+    if (IS_PC98_ARCH) return 0;
+    IDEController *ide = match_ide_controller(port);
+    if (ide == NULL || ide->base_io != port || (size == 4 && !ide->enable_pio32)) return 0;
+    IDEDevice *dev = ide->device[ide->select];
+    if (dev == NULL || dev->type != IDE_TYPE_HDD || (dev->status & (IDE_STATUS_BUSY|IDE_STATUS_DRQ)) != IDE_STATUS_DRQ) return 0;
+    if (dev->state != (to_mem ? IDE_DEV_DATA_READ : IDE_DEV_DATA_WRITE)) return 0;
+    IDEATADevice *d = static_cast<IDEATADevice*>(dev);
+    const uint64_t left = d->sector_total > d->sector_i ? (d->sector_total - d->sector_i) / size : 0;
+    if (left < 2) return 0;
+    if (n > left - 1u) n = (uint32_t)(left - 1u);
+    if (to_mem) memcpy(p,d->sector + d->sector_i,(size_t)n * size);
+    else memcpy(d->sector + d->sector_i,p,(size_t)n * size);
+    d->sector_i += (uint64_t)n * size;
+    return n;
+}
+
 static Bitu ide_baseio_r(Bitu port,Bitu iolen) {
     IDEController *ide = match_ide_controller(port);
     IDEDevice *dev;

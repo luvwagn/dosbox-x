@@ -152,6 +152,39 @@ template <typename T> static Bitu StrHostRun(const bool movs,const PhysPt si_bas
 		}																	\
 	}
 
+/* INS/OUTS on the data port of an IDE disk: words that stay in one page with a direct TLB pointer and in
+ * the drive's current data block, except its last one (which completes the block), are copied in one go.
+ * Charged as PIO mode 4 (120ns a word) and not as ISA bus cycles. Returns the number of elements done. */
+bool IDE_PIODataPort(Bitu port); /* not capped by "interruptible rep string op" */
+uint32_t IDE_PIOBlock(Bitu port,bool to_mem,HostPt p,uint32_t n,unsigned int size);
+template <typename T> static uint32_t StrIdeRun(const bool in,const PhysPt base,uint32_t &idx,const uint32_t add_mask,const Bits step,const Bitu count) {
+	if (step<0 || (reg_dx & 7u) != 0) return 0;
+	uint32_t n=StrRunLen(base,idx,true,add_mask,sizeof(T));
+	if (n>count) n=(uint32_t)count;
+	if (n<2) return 0;
+	const HostPt t=in ? get_tlb_write(base+idx) : get_tlb_read(base+idx);
+	if (!t) return 0;
+	uint32_t lo; uint64_t hi;
+	StrRunBounds(idx,n,true,sizeof(T),lo,hi);
+	if (!StrRunLimitOk(in ? es : (SegNames)core.base_val_ds,lo,hi)) return 0;
+	n=IDE_PIOBlock(reg_dx,in,t+(PhysPt)(base+idx),n,sizeof(T));
+	if (!n) return 0;
+	idx=(idx+n*(uint32_t)sizeof(T)) & add_mask;
+	const Bits delay=(Bits)(((int64_t)CPU_CycleMax*120*(int64_t)(n*(sizeof(T)/2u)))/1000000);
+	CPU_Cycles-=(Bits)n+delay;
+	CPU_IODelayRemoved+=delay;
+	return n;
+}
+#define STRING_IDE_RUN(in,T,base,idx)													\
+	if (count > 1) {														\
+		const uint32_t run_n=StrIdeRun<T>(in,base,idx,add_mask,add_index,count);						\
+		if (run_n) {														\
+			count-=run_n;													\
+			if (CPU_Cycles <= 0) break;										\
+			continue;													\
+		}															\
+	}
+
 void DoString(STRING_OP_NORMAL type) {
 	static PhysPt  si_base,di_base;
 	static uint32_t	si_index,di_index;
@@ -179,7 +212,8 @@ void DoString(STRING_OP_NORMAL type) {
 		 *      using REP OUTSB to the VGA palette suffered from audio quality problems. at this phase of implementation the
 		 *      "interruptible string ops" parameter is now merely a testing parameter that can be used to verify this code
 		 *      breaks and restarts string ops correctly. */
-		if (cpu_rep_max > 0 && count > (unsigned int)cpu_rep_max) {
+		if (cpu_rep_max > 0 && count > (unsigned int)cpu_rep_max &&
+			!((type == R_INSW || type == R_INSD || type == R_OUTSW || type == R_OUTSD) && IDE_PIODataPort(reg_dx))) {
 			count_left+=count-(unsigned int)cpu_rep_max;
 			count=(unsigned int)cpu_rep_max;
 		}
@@ -254,6 +288,7 @@ void DoString(STRING_OP_NORMAL type) {
 				case R_OUTSW:
 					add_index<<=1;
 					do {
+						STRING_IDE_RUN(false,uint16_t,si_base,si_index);
 						STRING_LIMIT_SRC(2);
 						IO_WriteW(reg_dx,StrLoadMw(si_base,si_index));
 						si_index=(si_index+(Bitu)add_index) & add_mask;
@@ -264,6 +299,7 @@ void DoString(STRING_OP_NORMAL type) {
 				case R_OUTSD:
 					add_index<<=2;
 					do {
+						STRING_IDE_RUN(false,uint32_t,si_base,si_index);
 						STRING_LIMIT_SRC(4);
 						IO_WriteD(reg_dx,LoadMd(si_base+si_index));
 						si_index=(si_index+(Bitu)add_index) & add_mask;
@@ -285,6 +321,7 @@ void DoString(STRING_OP_NORMAL type) {
 				case R_INSW:
 					add_index<<=1;
 					do {
+						STRING_IDE_RUN(true,uint16_t,di_base,di_index);
 						STRING_LIMIT_DST(2);
 						PAGING_PrepareWrite(di_base+di_index,2);
 						StrSaveMw(di_base,di_index,IO_ReadW(reg_dx));
@@ -296,6 +333,7 @@ void DoString(STRING_OP_NORMAL type) {
 				case R_INSD:
 					add_index<<=2;
 					do {
+						STRING_IDE_RUN(true,uint32_t,di_base,di_index);
 						STRING_LIMIT_DST(4);
 						PAGING_PrepareWrite(di_base+di_index,4);
 						SaveMd(di_base+di_index,IO_ReadD(reg_dx));
