@@ -1119,6 +1119,23 @@ struct VGA_ChainedShadowMap {
 };
 extern uint32_t VGA_MemWriteCount;
 extern uint32_t VGA_MemReadCount;
+
+/* Which 4KB pages of video memory were written since the last picture, so that the lines of a
+ * linear SVGA mode that nobody wrote to need not be compared (option "skip unchanged lines",
+ * VGA_SkipLines_* in vga_draw.cpp). Seen are:
+ *  - the guest's writes through the bank window and the linear framebuffer (VGA_TrackedHandler):
+ *    the first write to a page calls the handler, which marks the page and gives the TLB a host
+ *    pointer, so that the writes after it cost nothing. VGA_TrackNextPicture() takes them back.
+ *  - the S3's drawing engine: VGA_TrackWrite().
+ *  - the other memory handlers, by VGA_MemWriteCount: they mark everything.
+ * Whatever else writes to vga.mem.linear while an SVGA mode is on must call VGA_TrackWriteAll(). */
+extern bool vga_track_writes;			/* set once, before any handler is mapped */
+extern uint8_t *vga_track_now;			/* by page: written since VGA_TrackNextPicture() */
+extern uint8_t *vga_track_before;		/* by page: written in the picture before */
+static inline void VGA_TrackWrite(const uint32_t byteaddr) { vga_track_now[byteaddr >> 12u] = 1; }
+void VGA_TrackWriteAll(void);
+void VGA_TrackNextPicture(void);
+
 bool VGA_ChainedShadowable(VGA_ChainedShadowMap &m);
 void VGA_ChainedShadowLoad(const VGA_ChainedShadowMap &m,uint8_t *shadow,unsigned int page);
 void VGA_ChainedShadowStore(const VGA_ChainedShadowMap &m,const uint8_t *shadow,unsigned int page);

@@ -191,6 +191,7 @@ void VGA_Win31PublishCommit(void)
     Win31Publish::Shape current;
     if (win31_mode(current) && win31_pending.matches(current, win31_generation)) {
         memcpy(vga.mem.linear, win31_pending.pixels.data(), win31_pending.pixels.size());
+        VGA_TrackWriteAll();
         vga.draw.must_complete_frame = true;
     }
     win31_pending.cancel();
@@ -4367,13 +4368,77 @@ void VGA_FreeBiosLogo(void) {
 	BIOSlogo.free();
 }
 
+/* Lines of a linear SVGA mode that are certain to look as in the last picture: drawn straight from
+ * the same place in video memory, and nobody wrote to the pages they are in (VGA_TrackWrite and
+ * friends, vga.h). They are neither read nor compared. */
+bool vga_skip_lines_check = false;
+static struct {
+	std::vector<const uint8_t*>	src;		/* by line: video memory it was drawn from, NULL: drawn otherwise */
+	bool				record;		/* this picture is recorded in src */
+	bool				skip;		/* and lines may be skipped in it */
+	bool				whole;		/* all lines of the last picture reached the renderer */
+	unsigned int			errors;
+} vga_skip = { {}, false, false, false, 0 };
+
+static void VGA_SkipLines_Begin(void) {
+	const bool whole = vga_skip.whole;
+
+	vga_skip.record = vga_skip.skip = vga_skip.whole = false;
+	if (!vga_track_writes) return;
+
+	switch (vga.mode) {
+		case M_LIN8: case M_LIN15: case M_LIN16: case M_LIN32:
+			break;
+		default:
+			return;
+	}
+	if (video_debug_overlay) return;
+
+	VGA_TrackNextPicture();
+	if (!whole || vga_skip.src.size() != vga.draw.lines_total)
+		vga_skip.src.assign(vga.draw.lines_total,nullptr);
+	vga_skip.record = true;
+	vga_skip.skip = RENDER_CanSkipLines();
+}
+
+/* the line at data goes to the renderer next: NULL if it can be skipped, else data */
+static inline uint8_t *VGA_SkipLines_Line(uint8_t * const data) {
+	if (!vga_skip.record || vga.draw.lines_done >= vga_skip.src.size()) return data;
+
+	const uint8_t *&last = vga_skip.src[vga.draw.lines_done];
+	const uintptr_t start = (uintptr_t)data - (uintptr_t)vga.mem.linear;
+	const uintptr_t len = (uintptr_t)vga.draw.width * ((vga.draw.bpp + 7u) >> 3u);
+
+	if (len == 0 || start >= vga.mem.memsize || (start + len) > vga.mem.memsize) { /* TempLine: cursor, overlay, wraparound */
+		last = nullptr;
+		return data;
+	}
+	if (last != data) {
+		last = data;
+		return data;
+	}
+	if (!vga_skip.skip) return data;
+	/* the renderer compares whole machine words */
+	for (uintptr_t p=start >> 12u;p <= ((start + len + sizeof(Bitu) - 1u) >> 12u);p++) {
+		if (vga_track_before[p] | vga_track_now[p]) return data;
+	}
+	if (GCC_UNLIKELY(vga_skip_lines_check) && !RENDER_LineIsCached(data)) {
+		if (vga_skip.errors++ < 100)
+			LOG_MSG("SKIPLINES: line %u at %lx changed and nobody saw the write",(unsigned int)vga.draw.lines_done,(unsigned long)start);
+		return data;
+	}
+	return nullptr;
+}
+
 static void VGA_DrawSingleLine(Bitu /*blah*/) {
     unsigned int lines = 0;
     bool skiprender;
 
     vga.draw.hsync_events++;
-    if (vga.draw.lines_done == 0)
+    if (vga.draw.lines_done == 0) {
         vga.draw.must_complete_frame = true; /* frame started, vsync must complete it */
+        VGA_SkipLines_Begin();
+    }
 
 again:
     if (vga.draw.render_step == 0)
@@ -4472,6 +4537,7 @@ again:
                     memxor_greendotted_16bpp((uint16_t*)TempLine,(vga.draw.width>>1)*(vga.draw.bpp>>3),vga.draw.lines_done);
                 vga_3da_polled = false;
             }
+            if (vga_skip.record) VGA_SkipLines_Line(TempLine);
             RENDER_DRAWLINE_PROF(TempLine);
         } else {
             if ((CaptureState & CAPTURE_RAWIMAGE) && VGA_DrawRawLine && rawshot.capturing) {
@@ -4530,7 +4596,7 @@ again:
                 }
             }
 
-            RENDER_DRAWLINE_PROF(data);
+            RENDER_DRAWLINE_PROF(VGA_SkipLines_Line(data));
         }
     }
 
@@ -4557,6 +4623,7 @@ again:
             PIC_AddEvent(VGA_DrawSingleLine,vga.draw.delay.singleline_delay);
     } else {
         vga.draw.must_complete_frame = false;
+        vga_skip.whole = vga_skip.record && RENDER_LinesTaken();
         vga_mode_frames_since_time_base++;
         RENDER_EndUpdate(false);
     }

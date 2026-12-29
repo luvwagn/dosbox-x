@@ -3409,6 +3409,13 @@ void DOSBOX_SetupConfigSections(void) {
                       "In addition to the render on demand option, this option may further break timing dependent effects and/or cause problems with some games.");
     Pstring->SetBasic(true);
 
+    const char *skiplinesopt[] = { "auto","true","false","1","0","check",nullptr };
+    Pstring = secprop->Add_string("skip unchanged lines",Property::Changeable::OnlyAtStart,"auto");
+    Pstring->Set_values(skiplinesopt);
+    Pstring->Set_help("S3 cards, linear SVGA modes: remember which parts of video memory were written, and do not compare the\n"
+                      "lines of the picture that nobody wrote to. Default is auto, which is on for AAR only.\n"
+                      "check compares them all the same and logs any line that should not have been skipped.");
+
     Pstring = secprop->Add_string("scanline render on demand",Property::Changeable::Always,"auto");
     Pstring->Set_values(truefalseautoopt);
     Pstring->Set_help("Render video output at vsync or when something is changed mid frame, instead of stopping to render every scanline.\n"

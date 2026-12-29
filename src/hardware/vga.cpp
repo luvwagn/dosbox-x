@@ -194,6 +194,7 @@ bool                                vga_render_on_demand = false; // Render at v
 signed char                         vga_render_on_demand_user = -1;
 bool                                vga_render_wait_for_changes = false; // Skip rendering entirely, even at vsync, unless anything changes
 signed char                         vga_render_wait_for_changes_user = -1;
+extern bool                         vga_skip_lines_check;
 
 bool                                pc98_crt_mode = false;      // see port 6Ah command 40h/41h.
                                                                 // this boolean is the INVERSE of the bit.
@@ -968,6 +969,17 @@ void VGA_Reset(Section*) {
 		LOG_MSG("The option to skip rendering entirely if nothing changes is enabled.");
 
 	vga_memio_lfb_delay = section->Get_bool("lfb vmemdelay");
+
+	{
+		const char *str = section->Get_string("skip unchanged lines");
+		vga_skip_lines_check = !strcmp(str,"check");
+		vga_track_writes = vga_skip_lines_check || !strcmp(str,"true") || !strcmp(str,"1");
+#ifdef C_AAR
+		if (!strcmp(str,"auto")) vga_track_writes = true;
+#endif
+		/* only where every writer of video memory is known, see vga.h (svgaCard is set by now) */
+		if (!IS_VGA_ARCH || svgaCard != SVGA_S3Trio || vga_memio_lfb_delay) vga_track_writes = false;
+	}
 
 	vga_memio_delay_ns = section->Get_int("vmemdelay");
 	if (vga_memio_delay_ns < 0) {

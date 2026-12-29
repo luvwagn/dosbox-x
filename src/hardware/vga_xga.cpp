@@ -565,7 +565,10 @@ void XGA_DrawPoint(Bitu x, Bitu y, Bitu c) {
 				uint8_t shf = ((memaddr^1u)&1u)*4u;
 				if (GCC_UNLIKELY((memaddr/2) >= memsize)) break;
 				if (xga_mem_base != NULL) XGA_Mach8Point(mem,Mach32_Packed4Byte(memaddr),c,shf ^ 4u); /* Mach32 4 bpp */
-				else mem[memaddr/2] = (mem[memaddr/2] & (0xF0 >> shf)) + ((c&0xF) << shf);
+				else {
+					mem[memaddr/2] = (mem[memaddr/2] & (0xF0 >> shf)) + ((c&0xF) << shf);
+					VGA_TrackWrite(memaddr/2);
+				}
 			}
 			break;
 		case M_LIN8:
@@ -574,21 +577,28 @@ void XGA_DrawPoint(Bitu x, Bitu y, Bitu c) {
 			 * 1-bit glyph images in the eight planes of its off-screen font cache. Not applied on the S3, where it
 			 * has not been checked against the drivers (the engine state starts with WRT_MASK = 0). */
 			if (xga_mem_base != NULL) XGA_Mach8Point(mem,memaddr,c);
-			else
+			else {
 				mem[memaddr] = (uint8_t)c;
+				VGA_TrackWrite(memaddr);
+			}
 			break;
 		case M_LIN15:
 			if (GCC_UNLIKELY(memaddr*2 >= memsize)) break;
 			((uint16_t*)(mem))[memaddr] = (uint16_t)(c&0x7fff);
+			if (xga_mem_base == NULL) VGA_TrackWrite(memaddr*2u);
 			break;
 		case M_LIN16:
 			if (GCC_UNLIKELY(memaddr*2 >= memsize)) break;
 			if (xga_mem_base != NULL) XGA_Mach8Point(mem,memaddr*2u,c); /* Mach32 16 bpp */
-			else ((uint16_t*)(mem))[memaddr] = (uint16_t)(c&0xffff);
+			else {
+				((uint16_t*)(mem))[memaddr] = (uint16_t)(c&0xffff);
+				VGA_TrackWrite(memaddr*2u);
+			}
 			break;
 		case M_LIN32:
 			if (GCC_UNLIKELY(memaddr*4 >= memsize)) break;
 			((uint32_t*)(mem))[memaddr] = (uint32_t)c;
+			if (xga_mem_base == NULL) VGA_TrackWrite(memaddr*4u);
 			break;
 		default:
 			break;
@@ -1757,6 +1767,9 @@ template <typename T> static bool XGA_BlitRectFast(const Bitu val,const unsigned
 	T * const mem = (T*)vga.mem.linear;
 	for (int64_t y=y0;y <= y1;y++) {
 		const int64_t o = x0*sx + y*sy*pitch;
+		/* the row's pages: both ends and what is between them */
+		const uint32_t e0 = (uint32_t)((dstpos+o)*(int64_t)sizeof(T)), e1 = (uint32_t)((dstpos+o+(x1-x0)*sx)*(int64_t)sizeof(T));
+		for (uint32_t p=(e0 < e1 ? e0 : e1) >> 12u;p <= ((e0 < e1 ? e1 : e0) >> 12u);p++) vga_track_now[p] = 1;
 		XGA_BlitRow<T>(mem+dstpos+o,solid ? nullptr : mem+srcpos+o,(uint32_t)(x1-x0+1),(intptr_t)sx,pixmask,(mixmode & 0xFu) == 7u,m,solid,color);
 	}
 	return true;
@@ -2748,15 +2761,20 @@ void XGA_DrawVirgePixel(XGAStatus::XGA_VirgeState::reggroup &rset,unsigned int x
 			memaddr = (uint32_t)((y * rset.dst_stride) + x) + rset.dst_base;
 			if (GCC_UNLIKELY(memaddr >= vga.mem.memsize)) break;
 			vga.mem.linear[memaddr] = (uint8_t)c;
+			VGA_TrackWrite(memaddr);
 			break;
 		case 1: // 16 bits/pixel
 			memaddr = (uint32_t)((y * rset.dst_stride) + (x*2)) + rset.dst_base;
 			if (GCC_UNLIKELY(memaddr >= vga.mem.memsize)) break;
 			*((uint16_t*)(vga.mem.linear+memaddr)) = (uint16_t)(c&0xffff);
+			VGA_TrackWrite(memaddr);
+			VGA_TrackWrite(memaddr+1u);
 			break;
 		case 2: // 24/32 bits/pixel
 			memaddr = (uint32_t)((y * rset.dst_stride) + (x*xga.virge.truecolor_bypp)) + rset.dst_base;
 			if (GCC_UNLIKELY(memaddr >= vga.mem.memsize)) break;
+			VGA_TrackWrite(memaddr);
+			VGA_TrackWrite(memaddr+3u);
 			if (xga.virge.truecolor_mask == 0xFFFFFFFFu) {
 				*((uint32_t*)(vga.mem.linear+memaddr)) = (uint32_t)c;
 			}

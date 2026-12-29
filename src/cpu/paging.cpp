@@ -1144,6 +1144,8 @@ static void PAGING_DebugReapply(void) {
 		if (paging.tlb.writehandler[d.page] != &debugbp_handler && paging.tlb.writehandler[d.page] != &init_page_handler) {
 			d.wr = paging.tlb.write[d.page];
 			d.wh = paging.tlb.writehandler[d.page];
+			/* a pointer that the handler takes back later must not stay here */
+			if (d.wh->getFlags() & PFLAG_TRACKWRITE) d.wr = nullptr;
 			paging.tlb.write[d.page] = nullptr;
 			paging.tlb.writehandler[d.page] = &debugbp_handler;
 		}

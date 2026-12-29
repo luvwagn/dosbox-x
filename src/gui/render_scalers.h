@@ -22,6 +22,9 @@
 //#include "render.h"
 #include "video.h"
 
+/* the line functions take NULL for a line that has not changed (RENDER_CanSkipLines) */
+#define RENDER_NULL_INPUT
+
 //remove these, but first src/output/output_gamelink.cpp needs to stop using these
 #define SCALER_MAXWIDTH		800
 #define SCALER_MAXHEIGHT	600

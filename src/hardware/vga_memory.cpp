@@ -2385,6 +2385,49 @@ public:
 	}
 };
 
+/* VGA_Map_Handler or VGA_LFB_Handler with the writes seen, see vga.h. No PFLAG_WRITEABLE: the
+ * paging code maps the page for reading only and leaves writes to the handler. */
+bool vga_track_writes = false;
+uint8_t *vga_track_now = NULL;
+uint8_t *vga_track_before = NULL;
+static uint32_t vga_track_pages = 0;
+static uint32_t vga_track_count = 0;			/* VGA_MemWriteCount at the last picture */
+static uint32_t vga_track_linked[2048];			/* linear pages with a pointer in the TLB */
+static unsigned int vga_track_nlinked = 0;
+static void VGA_TrackUnlink(void);
+
+template <class baseHandler> class VGA_TrackedHandler : public baseHandler {
+public:
+	VGA_TrackedHandler() : baseHandler(PFLAG_READABLE|PFLAG_NOCODE|PFLAG_TRACKWRITE) {}
+	HostPt GetHostWritePt(PageNum phys_page) override {
+		const HostPt p = baseHandler::GetHostWritePt(phys_page);
+		VGA_TrackWrite((uint32_t)(p - vga.mem.linear));
+		vga.draw.must_complete_frame = true;
+		return p;
+	}
+	void writeb(PhysPt addr,uint8_t val) override { host_writeb(Open(addr) + (addr & 0xFFFu),val); }
+	void writew(PhysPt addr,uint16_t val) override { host_writew(Open(addr) + (addr & 0xFFFu),val); }
+	void writed(PhysPt addr,uint32_t val) override { host_writed(Open(addr) + (addr & 0xFFFu),val); }
+private:
+	/* mark the page, and let the following writes go straight to memory. Not when another handler
+	 * is in front of this one (exceptions, data breakpoints): it has to see them all. */
+	HostPt Open(const PhysPt addr) {
+		const HostPt p = GetHostWritePt(PAGING_GetPhysicalPageNumber(addr));
+		const uint32_t lin_page = (uint32_t)(addr >> 12u);
+		if (paging.tlb.writehandler[lin_page] == this && paging.tlb.write[lin_page] == nullptr) {
+			/* full after many TLB flushes, or in modes that do not call VGA_TrackNextPicture() */
+			if (vga_track_nlinked >= (sizeof(vga_track_linked)/sizeof(vga_track_linked[0]))) VGA_TrackUnlink();
+			paging.tlb.write[lin_page] = p - ((LinearPt)lin_page << 12u);
+			vga_track_linked[vga_track_nlinked++] = lin_page;
+		}
+		return p;
+	}
+};
+
+void VGA_TrackWriteAll(void) {
+	if (vga_track_now != NULL) memset(vga_track_now,1,vga_track_pages);
+}
+
 class VGA_Slow_CGA_Handler : public PageHandler {
 public:
 	VGA_Slow_CGA_Handler() : PageHandler(PFLAG_NOCODE) {}
@@ -2863,6 +2906,7 @@ static struct vg {
 	VGA_SlowLFBHandler<VGA_PC98_LFB_Handler>	map_lfb_pc98_slow;
 	VGA_Map_Handler					map;
 	VGA_SlowLFBHandler<VGA_Map_Handler>		map_slow;
+	VGA_TrackedHandler<VGA_Map_Handler>		map_track;
 	VGA_Slow_CGA_Handler				slow;
 	VGA_CGATEXT_PageHandler				cgatext;
 	VGA_MCGATEXT_PageHandler			mcgatext;
@@ -2881,6 +2925,7 @@ static struct vg {
 	HERC_InColor_Graphics_Handler			herc_incolor_graphics;
 	VGA_LFB_Handler					lfb;
 	VGA_SlowLFBHandler<VGA_LFB_Handler>		lfb_slow;
+	VGA_TrackedHandler<VGA_LFB_Handler>		lfb_track;
 	VGA_MMIO_Handler				mmio;
 	VGA_Mach32MMIO_Handler				mach32_mmio;
 	VGA_AMS_Handler					ams;
@@ -2893,6 +2938,32 @@ static struct vg {
 	VGA_PC98_256Planar_PageHandler			pc98_256planar;
 	VGA_Empty_Handler				empty;
 } vgaph;
+
+/* take the pointers back. One that the paging code dropped or replaced meanwhile is not ours any
+ * more; where the handler is still in place, no pointer is always right. */
+static void VGA_TrackUnlink(void) {
+	for (unsigned int i=0;i < vga_track_nlinked;i++) {
+		const uint32_t page = vga_track_linked[i];
+		const PageHandler * const h = paging.tlb.writehandler[page];
+		if (h == &vgaph.map_track || h == &vgaph.lfb_track) paging.tlb.write[page] = nullptr;
+	}
+	vga_track_nlinked = 0;
+}
+
+/* a new picture is about to be drawn: what was written up to now belongs to it, and the next write
+ * to each page has to be seen again */
+void VGA_TrackNextPicture(void) {
+	VGA_TrackUnlink();
+
+	if (vga_track_count != VGA_MemWriteCount) {
+		vga_track_count = VGA_MemWriteCount;
+		VGA_TrackWriteAll();
+	}
+	uint8_t * const t = vga_track_before;
+	vga_track_before = vga_track_now;
+	vga_track_now = t;
+	memset(vga_track_now,0,vga_track_pages);
+}
 
 /* backdoor PC-98 memory I/O interface for GDC drawing code in vga_pc98_gdc_draw.cpp.
  * The GDC drawing code must not access video memory through CPU memory I/O functions
@@ -3203,6 +3274,8 @@ void VGA_SetupHandlers(void) {
 	if ((dos.loaded_codepage == 936 || dos.loaded_codepage == 950 || dos.loaded_codepage == 951) && RunningProgram.size() > 3 && !strncmp(RunningProgram.c_str(), "ET", 2)) enveten = true;
 	runeten = !vga_fill_inactive_ram && enveten && (dos.loaded_codepage == 936 || dos.loaded_codepage == 950 || dos.loaded_codepage == 951) && ((RunningProgram.size() > 3 && !strncmp(RunningProgram.c_str(), "ET", 2)) || !TTF_using());
 
+	if (vga_track_writes && newHandler == &vgaph.map) newHandler = &vgaph.map_track;
+
 	if (vga.dosboxig.force_A0000) {
 		vgapages.base = VGA_PAGE_A0;
 		vgapages.mask = 0xffff & vga.mem.memmask;
@@ -3425,7 +3498,9 @@ void VGA_StartUpdateLFB(void) {
 		else {
 			vga.lfb.page = (unsigned int)(vga.s3.la_window & la_winmsk) << 4u;
 			vga.lfb.addr = (unsigned int)(vga.s3.la_window & la_winmsk) << 16u;
-			vga.lfb.handler = vga_memio_lfb_delay ? &vgaph.lfb_slow : &vgaph.lfb;
+			if (vga_memio_lfb_delay) vga.lfb.handler = &vgaph.lfb_slow;
+			else if (vga_track_writes) vga.lfb.handler = &vgaph.lfb_track;
+			else vga.lfb.handler = &vgaph.lfb;
 			MEM_SetLFB((unsigned int)(vga.s3.la_window & la_winmsk) << 4u,(unsigned int)vga.mem.memsize/4096u, vga.lfb.handler, &vgaph.mmio);
 		}
 	}
@@ -3467,6 +3542,14 @@ void VGA_SetupMemory() {
         vga.mem.linear_orgptr = new uint8_t[vga.mem.memsize+4096u+32u];
         memset(vga.mem.linear_orgptr,0,vga.mem.memsize+4096u+32u);
         vga.mem.linear=(uint8_t*)(((uintptr_t)vga.mem.linear_orgptr + 4096ull-1ull) & ~(4096ull-1ull));
+
+        delete[] vga_track_now;
+        delete[] vga_track_before;
+        vga_track_pages = (uint32_t)(vga.mem.memsize >> 12u) + 2u;
+        vga_track_now = new uint8_t[vga_track_pages];
+        vga_track_before = new uint8_t[vga_track_pages];
+        memset(vga_track_before,1,vga_track_pages);
+        VGA_TrackWriteAll();
 
         /* HACK. try to avoid stale pointers */
 	    vga.draw.linear_base = vga.mem.linear;
@@ -3549,6 +3632,7 @@ void POD_Load_VGA_Memory( std::istream& stream )
 
 	// - pure data
 	READ_POD_SIZE( vga.mem.linear, sizeof(uint8_t) * vga.mem.memsize);
+	VGA_TrackWriteAll();
 
 	//***************************************************
 	//***************************************************

@@ -460,6 +460,19 @@ bool RENDER_StartUpdate(void) {
     return true;
 }
 
+bool RENDER_CanSkipLines(void) {
+    return render.updating && !render.disablerender && !render.fullFrame && !render.scale.complexHandler &&
+        RENDER_DrawLine == RENDER_StartLineHandler;
+}
+
+bool RENDER_LinesTaken(void) {
+    return render.updating && render.active && !render.disablerender && RENDER_DrawLine != RENDER_EmptyLineHandler;
+}
+
+bool RENDER_LineIsCached(const void *s) {
+    return RENDER_DrawLine_scanline_cacheHit(s);
+}
+
 static void RENDER_Halt( void ) {
     RENDER_DrawLine = RENDER_EmptyLineHandler;
     AARPROF_GFX_EndUpdate(nullptr);

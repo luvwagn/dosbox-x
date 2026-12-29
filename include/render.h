@@ -198,6 +198,13 @@ extern Bitu last_gfx_flags;
 extern ScalerLineHandler_t RENDER_DrawLine;
 void RENDER_SetSize(Bitu width,Bitu height,Bitu bpp,float fps,double scrn_ratio);
 bool RENDER_StartUpdate(void);
+/* right after a picture was started: RENDER_DrawLine(NULL) may stand for a line that is as it was in
+ * the last picture */
+bool RENDER_CanSkipLines(void);
+/* right before the picture ends: all its lines so far reached the line cache */
+bool RENDER_LinesTaken(void);
+/* the next line of the picture is the same as in the line cache (for checking) */
+bool RENDER_LineIsCached(const void *s);
 void RENDER_EndUpdate(bool abort);
 void RENDER_SetPal(uint8_t entry,uint8_t red,uint8_t green,uint8_t blue);
 bool RENDER_GetForceUpdate(void);

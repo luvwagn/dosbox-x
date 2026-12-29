@@ -68,6 +68,7 @@ static inline Bitu MEMMASK_Combine(const Bitu a,const Bitu b) {
 #define PFLAG_NOCODE		0x10u					//No dynamic code can be generated here
 #define PFLAG_INIT		0x20u					//No dynamic code can be generated here
 #define PFLAG_HASCODE16		0x40u					//Page contains 16-bit dynamic code
+#define PFLAG_TRACKWRITE	0x80u					//Host memory, but writes go through the handler until it lets the TLB have a pointer (VGA_TrackedHandler)
 #define PFLAG_HASCODE		(PFLAG_HASCODE32|PFLAG_HASCODE16)
 
 #define LINK_START		((1024+64)/4)				//Start right after the HMA

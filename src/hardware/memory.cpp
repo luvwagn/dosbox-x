@@ -2888,8 +2888,8 @@ void physdev_writeb(const PhysPt64 addr,const uint8_t val) {
 	const PageNum pagenum = (PageNum)(addr >> (PhysPt64)12u);
 	PageHandler *ph = MEM_GetPageHandler(pagenum);
 
-	if (ph->flags & PFLAG_WRITEABLE) {
-		*((uint8_t*)(ph->GetHostReadPt(pagenum)+((unsigned int)addr&0xFFFu))) = val;
+	if (ph->flags & (PFLAG_WRITEABLE|PFLAG_TRACKWRITE)) {
+		*((uint8_t*)(ph->GetHostWritePt(pagenum)+((unsigned int)addr&0xFFFu))) = val;
 	}
 	else {
 		/* This hack is necessary because of the weird way that CPU linear addresses
@@ -2906,7 +2906,7 @@ void physdev_writew(const PhysPt64 addr,const uint16_t val) {
 		const PageNum pagenum = (PageNum)(addr >> (PhysPt64)12u);
 		PageHandler *ph = MEM_GetPageHandler(pagenum);
 
-		if (ph->flags & PFLAG_WRITEABLE) {
+		if (ph->flags & (PFLAG_WRITEABLE|PFLAG_TRACKWRITE)) {
 			*((uint16_t*)(ph->GetHostWritePt(pagenum)+((unsigned int)addr&0xFFFu))) = val;
 		}
 		else {
@@ -2929,7 +2929,7 @@ void physdev_writed(const PhysPt64 addr,const uint32_t val) {
 		const PageNum pagenum = (PageNum)(addr >> (PhysPt64)12u);
 		PageHandler *ph = MEM_GetPageHandler(pagenum);
 
-		if (ph->flags & PFLAG_WRITEABLE) {
+		if (ph->flags & (PFLAG_WRITEABLE|PFLAG_TRACKWRITE)) {
 			*((uint32_t*)(ph->GetHostWritePt(pagenum)+((unsigned int)addr&0xFFFu))) = val;
 		}
 		else {

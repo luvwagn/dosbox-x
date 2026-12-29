@@ -209,6 +209,7 @@ static bool S3D_SetupCommon(S3DContext &c, uint32_t cmd, const uint32_t *regs) {
 	c.memsize = vga.mem.memsize;
 	c.memmask = vga.mem.memmask;
 	if (c.vram == NULL || c.memsize == 0) return false;
+	VGA_TrackWriteAll();
 
 	c.cmd = cmd;
 	c.command = S3D_CMD_COMMAND(cmd);
