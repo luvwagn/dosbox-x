@@ -122,6 +122,35 @@ void resetFontSize(), drawmenu(Bitu val);
 #endif
 void SetWindowTransparency(int trans);
 
+#ifdef C_AAR
+/* Indexed output: the display gets a new palette with the next picture that is presented, so a frame
+ * in which only colors changed (a fade of a still picture) has to be presented as well. */
+static bool aar_palette_unsent = false;
+
+static void AAR_NotePalette(void) {
+    static uint8_t sent[256][3];
+
+    for (unsigned int i=0;i < 256;i++) {
+        const uint8_t c[3] = { render.pal.rgb[i].red, render.pal.rgb[i].green, render.pal.rgb[i].blue };
+        if (memcmp(sent[i],c,3) != 0) {
+            memcpy(sent[i],c,3);
+            aar_palette_unsent = true;
+        }
+    }
+}
+
+static void AAR_PresentPalette(void) {
+    uint8_t *pixels = nullptr;
+    Bitu pitch = 0;
+
+    /* one line is enough to have the picture presented: the pixels are all there already */
+    if (sdl.draw.height < 2 || !GFX_StartUpdate(pixels,pitch)) return;
+    const uint16_t lines[3] = { 0, 1, (uint16_t)(sdl.draw.height - 1) };
+    AARPROF_GFX_EndUpdate(lines);
+    aar_palette_unsent = false;
+}
+#endif
+
 static void Check_Palette(void) {
     /* Clean up any previous changed palette data */
     if (render.pal.changed) {
@@ -134,6 +163,9 @@ static void Check_Palette(void) {
     switch (render.scale.outMode) {
         case scalerMode8:
             GFX_SetPalette(render.pal.first,render.pal.last-render.pal.first+1,(GFX_PalEntry *)&render.pal.rgb[render.pal.first]);
+#ifdef C_AAR
+            AAR_NotePalette();
+#endif
             break;
         case scalerMode15:
         case scalerMode16:
@@ -529,6 +561,9 @@ void RENDER_EndUpdate( bool abort ) {
         }
         if ( render.scale.outWrite) {
             AARPROF_GFX_EndUpdate( abort? NULL : Scaler_ChangedLines );
+#ifdef C_AAR
+            if (!abort) aar_palette_unsent = false;
+#endif
             render.frameskip.hadSkip[render.frameskip.index] = 0;
         } else {
 #if 0
@@ -541,6 +576,9 @@ void RENDER_EndUpdate( bool abort ) {
             // Force output to update the screen even if nothing changed...
             // works only with Direct3D output (GFX_StartUpdate() was probably not even called)
             if (RENDER_GetForceUpdate()) AARPROF_GFX_EndUpdate(nullptr);
+#ifdef C_AAR
+            else if (aar_palette_unsent && !abort && render.active) AAR_PresentPalette();
+#endif
         }
     }
     render.frameskip.index = (render.frameskip.index + 1) & (RENDER_SKIP_CACHE - 1);
