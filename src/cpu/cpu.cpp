@@ -3560,6 +3560,43 @@ bool XMS_InitFlatRealMode(void) {
 	return false;
 }
 
+/* What loading a data segment register from a descriptor gave, kept for the next load of the same
+ * selector: 16-bit protected mode code (Windows 3.x and the 16-bit half of Windows 9x) loads ES and DS
+ * for nearly every access through a far pointer, with the same few selectors again and again.
+ * An entry holds no assumption about the descriptor table: each load reads the 8 bytes of the
+ * descriptor from guest memory as before, and the entry is used only if they are the same and the
+ * selector (with its RPL), the CPL, the CPU type and "segment limits" are too. The checks, which depend on
+ * nothing else, passed when the entry was made. Its descriptor has the accessed bit set (it is made after
+ * SetAccessed()), so a table entry whose bit was cleared since does not match and gets it set again. */
+struct SegLoadEntry {
+	uint32_t key;			/* seg_load_key(), 0: empty */
+	uint32_t desc[2];		/* the descriptor */
+	uint32_t ar;
+	PhysPt phys,limit;
+	SegCheck check;
+	bool expanddown;
+	uint8_t fast;
+};
+#define SEG_LOAD_ENTRIES 64u	/* a power of 2 */
+static SegLoadEntry seg_load_entries[SEG_LOAD_ENTRIES];
+
+static INLINE uint32_t seg_load_key(uint16_t value) {
+	return (uint32_t)value | ((uint32_t)(cpu.cpl & 3u) << 16u) | (do_seg_limits ? (1u << 18u) : 0u) |
+		(1u << 19u) | ((uint32_t)CPU_ArchitectureType << 20u);
+}
+
+/* the host address of the descriptor of a selector, or NULL if it is outside its table, not in one page or
+ * not in plain memory that is mapped now (then the usual way decides) */
+static INLINE HostPt seg_load_descriptor(uint16_t value) {
+	const Bitu ofs = value & ~7u;
+	const bool ldt = (value & 4u) != 0;
+	if (ofs >= (ldt ? cpu.gdt.GetLDTLimit() : cpu.gdt.GetLimit())) return NULL;
+	const LinearPt address = (LinearPt)((ldt ? cpu.gdt.GetLDTBase() : cpu.gdt.GetBase()) + ofs);
+	if ((address & 0xfffu) > 0xff8u) return NULL;
+	const HostPt tlb_addr = get_tlb_read(address);
+	return tlb_addr ? tlb_addr + address : NULL;
+}
+
 /* "segment limits=false": one kind of limit fault is still raised. Windows 9x takes a segment away from a
  * display driver by setting the limit of its descriptor to 0 (VDD, the extra screen selectors), and waits for
  * the #GP to give the driver the video hardware back. Without the fault the driver polls a register that is not
@@ -3650,6 +3687,19 @@ bool CPU_SetSegGeneral(SegNames seg,uint16_t value) {
 				CPU_SetSegNullHidden(seg);
 				return false;
 			}
+			SegLoadEntry &entry = seg_load_entries[(value >> 3u) & (SEG_LOAD_ENTRIES - 1u)];
+			const uint32_t key = seg_load_key(value);
+			const HostPt table = seg_load_descriptor(value);
+			if (table && entry.key == key && host_readd(table) == entry.desc[0] && host_readd(table+4) == entry.desc[1]) {
+				Segs.val[seg]=value;
+				Segs.phys[seg]=entry.phys;
+				Segs.limit[seg]=entry.limit;
+				Segs.expanddown[seg]=entry.expanddown;
+				Segs.ar[seg]=entry.ar;
+				Segs_fast[seg]=entry.fast;	/* what CPU_SegUpdateFast() makes of these */
+				Segs_check[seg]=entry.check;
+				return false;
+			}
 			Descriptor desc;
 			if (!cpu.gdt.GetDescriptor(value,desc)) {
 				return CPU_PrepareException(EXCEPTION_GP,value & 0xfffc);
@@ -3684,6 +3734,20 @@ bool CPU_SetSegGeneral(SegNames seg,uint16_t value) {
 			CPU_SetSegAR(seg,desc.GetAccessRights()); desc.SetAccessed();
 			if (GCC_UNLIKELY(!do_seg_limits && desc.GetLimit()==0) && !desc.GetExpandDown() && CPU_RevokedSegUnmapped())
 				Segs.phys[seg]=REVOKED_SEG_BASE;
+
+			/* not with limit 0 and "segment limits=false": what that gives depends on the page tables too, see
+			 * CPU_RevokedSegUnmapped() */
+			if (table && (do_seg_limits || desc.GetLimit()!=0)) {
+				entry.key=key;
+				entry.desc[0]=host_readd(table);
+				entry.desc[1]=host_readd(table+4);
+				entry.phys=Segs.phys[seg];
+				entry.limit=Segs.limit[seg];
+				entry.expanddown=Segs.expanddown[seg];
+				entry.ar=Segs.ar[seg];
+				entry.fast=Segs_fast[seg];
+				entry.check=Segs_check[seg];
+			}
 		}
 
 		return false;
