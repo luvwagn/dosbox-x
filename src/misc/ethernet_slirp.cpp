@@ -28,7 +28,8 @@
 #include <map>
 #include "dosbox.h"
 #ifdef C_AAR
-#include "SDL.h"
+#include <aar/app.h>
+#include "aar_sched.h"
 #endif
 
 extern std::string niclist;
@@ -393,10 +394,15 @@ std::map<int, int> SlirpEthernetConnection::SetupPortForwards(const bool is_udp,
 
 void SlirpEthernetConnection::SendPacket(const uint8_t* packet, int len)
 {
-	slirp_input(slirp, packet, len);
 #ifdef C_AAR
-	last_traffic = SDL_GetTicks();
-	last_poll = 0;
+	const uint64_t start = aar_time_us();
+	slirp_input(slirp, packet, len);
+	last_traffic = aar_time_us();
+	aarpc_net.sends++;
+	aarpc_net.send_us += last_traffic - start;
+	aarpc_net.us += last_traffic - start;
+#else
+	slirp_input(slirp, packet, len);
 #endif
 }
 
@@ -404,11 +410,12 @@ void SlirpEthernetConnection::GetPackets(std::function<void(const uint8_t*, int)
 {
 	get_packet_callback = callback;
 #ifdef C_AAR
-	/* Called every emulated ms, but each poll is a round trip to the Amiga's TCP/IP stack:
-	 * every 2 ms of real time while there is traffic, otherwise every 20 ms. */
-	const uint32_t now = SDL_GetTicks();
-	if (last_poll != 0 && now - last_poll < (now - last_traffic < 250 ? 2u : 20u)) return;
-	last_poll = now | 1;
+	/* Called every emulated ms, but each poll is a round trip to the Amiga's TCP/IP stack
+	 * and the emulation stands still for it. So the pause before the next one goes by what
+	 * the last one took: with traffic at least 2 ms and three times as long, otherwise at
+	 * least 20 ms and twenty times as long. */
+	const uint64_t start = aar_time_us();
+	if (start < next_poll) return;
 #endif
 	uint32_t timeout_ms = 0;
 	PollsClear();
@@ -417,12 +424,23 @@ void SlirpEthernetConnection::GetPackets(std::function<void(const uint8_t*, int)
 	bool poll_failed = !PollsPoll(timeout_ms);
 	slirp_pollfds_poll(slirp, poll_failed, slirp_get_revents, this);
 	TimersRun();
+#ifdef C_AAR
+	const uint64_t end = aar_time_us(), took = end - start;
+	if (end - last_traffic < 250000) next_poll = end + std::max<uint64_t>(2000, took * 3);
+	else next_poll = end + std::max<uint64_t>(20000, took * 20);
+	aarpc_net.polls++;
+	aarpc_net.poll_us += took;
+	aarpc_net.us += took;
+	if (took > aarpc_net.max_us) aarpc_net.max_us = took;
+#endif
 }
 
 void SlirpEthernetConnection::ReceivePacket(const uint8_t* packet, int len)
 {
 #ifdef C_AAR
-	last_traffic = SDL_GetTicks();
+	last_traffic = aar_time_us();
+	aarpc_net.rx++;
+	aarpc_net.rx_bytes += (uint64_t)len;
 #endif
 	get_packet_callback(packet, len);
 }
