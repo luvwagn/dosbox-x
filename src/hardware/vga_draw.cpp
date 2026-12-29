@@ -7880,8 +7880,10 @@ void ChooseRenderOnDemand(void) {
 	/* Waiting for changes needs every write to video memory to be seen (must_complete_frame).
 	 * SVGA modes map video memory straight into the guest (VGA_Map_Handler, VGA_LFB_Handler:
 	 * host pointers, no handler call), so their writes are not seen and the last pixels drawn
-	 * would stay off the screen: no waiting there. */
-	if (vga_render_on_demand && !(IS_VGA_ARCH && svgaCard != SVGA_None && isSVGAMode()))
+	 * would stay off the screen: no waiting there. M_LIN8 counts whatever its size:
+	 * VGA_SetupDrawing comes here before it has the new one, and with the size of the mode before
+	 * (320x400, the boot picture of Windows 98) the desktop froze. */
+	if (vga_render_on_demand && !(IS_VGA_ARCH && svgaCard != SVGA_None && (vga.mode == M_LIN8 || isSVGAMode())))
 		vga_render_wait_for_changes = vga_render_wait_for_changes_user > 0;
 	else
 		vga_render_wait_for_changes = false;
