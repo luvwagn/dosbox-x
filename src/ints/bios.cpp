@@ -2063,8 +2063,8 @@ void isapnp_write_port(Bitu port,Bitu val,Bitu /*iolen*/) {
                 unsigned int np = ((val & 0xFF) << 2) | 3;
                 if (np != ISA_PNP_WPORT) {
                     if (ISAPNP_PNP_READ_PORT != NULL) {
-                        ISAPNP_PNP_READ_PORT = NULL;
                         delete ISAPNP_PNP_READ_PORT;
+                        ISAPNP_PNP_READ_PORT = NULL;
                     }
 
                     if (np >= 0x200 && np <= 0x3FF) { /* allowable port I/O range according to spec */
@@ -12810,7 +12810,7 @@ startfunction:
 #if C_AAR
         {
             /* Credits of the AAR port, centered below the logo. "\n" puts the cursor at the start of the next row. */
-            static const char *const credits[] = { "AAR by MiDWaN", "(Dimitris Panokostas)", "", "AAR DOSBox-X by Brian King" };
+            static const char *const credits[] = { "AAR by MiDWaN", "(Dimitris Panokostas)", "", "AAR DOSBox-X by luVWagn", "(Brian King)" };
             for (const char *line : credits) {
                 const int cx = logo_x + (28 - (int)strlen(line)) / 2;
                 int cy = credit_y++ - 1;
