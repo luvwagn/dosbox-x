@@ -1498,6 +1498,11 @@ bool always_report_triple_fault = false;
 void On_Software_CPU_Reset();
 static void CPU_QueueReset(int signal);
 
+/* see CPU_RevokedSegUnmapped() */
+#define REVOKED_SEG_BASE 0xE0000000u
+#define REVOKED_SEG_LOW  0xD0000000u	/* the guest may have nothing mapped from here to HIGH: offsets of up to */
+#define REVOKED_SEG_HIGH 0xF0000000u	/* 256MB in both directions (32-bit offsets into the frame buffer) */
+
 void CPU_Exception(Bitu which, Bitu error)
 {
     assert(which < 0x20);
@@ -1505,6 +1510,15 @@ void CPU_Exception(Bitu which, Bitu error)
 
     if (which >= 0x20)
         E_Exit("CPU_Exception: Exception %d is out of range.", (int)which);
+
+    /* an access through a segment with limit 0, see CPU_RevokedSegUnmapped() */
+    if (which == EXCEPTION_PF && !do_seg_limits && (uint32_t)(paging.cr2 - REVOKED_SEG_LOW) < REVOKED_SEG_HIGH - REVOKED_SEG_LOW &&
+        (Segs.phys[ds] == REVOKED_SEG_BASE || Segs.phys[es] == REVOKED_SEG_BASE ||
+         Segs.phys[fs] == REVOKED_SEG_BASE || Segs.phys[gs] == REVOKED_SEG_BASE))
+    {
+        which = EXCEPTION_GP;
+        error = 0;
+    }
 
     const bool track_delivery = cpu_double_fault_enable && cpu.pmode && CPU_ArchitectureType >= CPU_ARCHTYPE_286;
     const int first = cpu_exception_delivery;
@@ -3546,6 +3560,21 @@ bool XMS_InitFlatRealMode(void) {
 	return false;
 }
 
+/* "segment limits=false": one kind of limit fault is still raised. Windows 9x takes a segment away from a
+ * display driver by setting the limit of its descriptor to 0 (VDD, the extra screen selectors), and waits for
+ * the #GP to give the driver the video hardware back. Without the fault the driver polls a register that is not
+ * mapped, for good. So that this costs nothing per memory access, a data segment with a byte limit of 0 gets a
+ * base in linear memory that the guest has not mapped, and CPU_Exception() makes a #GP of the page fault there.
+ * Differs from the hardware in one case: the byte at offset 0 cannot be read or written either. */
+static bool CPU_RevokedSegUnmapped(void) {
+	if (!paging.enabled) return false;
+	const PhysPt dir = (PhysPt)(paging.base.page << 12);
+	for (uint32_t i = REVOKED_SEG_LOW >> 22; i < REVOKED_SEG_HIGH >> 22; i++) {
+		if (phys_readd(dir + i * 4) & 1) return false;
+	}
+	return true;
+}
+
 bool CPU_SetSegGeneral(SegNames seg,uint16_t value) {
 	if (!cpu.pmode || (reg_flags & FLAG_VM)) {
 		Segs.val[seg]=value;
@@ -3653,6 +3682,8 @@ bool CPU_SetSegGeneral(SegNames seg,uint16_t value) {
 			Segs.limit[seg]=do_seg_limits?(PhysPt)desc.GetLimit():((PhysPt)(~0UL));
 			Segs.expanddown[seg]=desc.GetExpandDown();
 			CPU_SetSegAR(seg,desc.GetAccessRights()); desc.SetAccessed();
+			if (GCC_UNLIKELY(!do_seg_limits && desc.GetLimit()==0) && !desc.GetExpandDown() && CPU_RevokedSegUnmapped())
+				Segs.phys[seg]=REVOKED_SEG_BASE;
 		}
 
 		return false;
