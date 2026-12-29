@@ -27,6 +27,9 @@
 #include <cassert>
 #include <map>
 #include "dosbox.h"
+#ifdef C_AAR
+#include "SDL.h"
+#endif
 
 extern std::string niclist;
 
@@ -391,11 +394,22 @@ std::map<int, int> SlirpEthernetConnection::SetupPortForwards(const bool is_udp,
 void SlirpEthernetConnection::SendPacket(const uint8_t* packet, int len)
 {
 	slirp_input(slirp, packet, len);
+#ifdef C_AAR
+	last_traffic = SDL_GetTicks();
+	last_poll = 0;
+#endif
 }
 
 void SlirpEthernetConnection::GetPackets(std::function<void(const uint8_t*, int)> callback)
 {
 	get_packet_callback = callback;
+#ifdef C_AAR
+	/* Called every emulated ms, but each poll is a round trip to the Amiga's TCP/IP stack:
+	 * every 2 ms of real time while there is traffic, otherwise every 20 ms. */
+	const uint32_t now = SDL_GetTicks();
+	if (last_poll != 0 && now - last_poll < (now - last_traffic < 250 ? 2u : 20u)) return;
+	last_poll = now | 1;
+#endif
 	uint32_t timeout_ms = 0;
 	PollsClear();
 	PollsAddRegistered();
@@ -407,6 +421,9 @@ void SlirpEthernetConnection::GetPackets(std::function<void(const uint8_t*, int)
 
 void SlirpEthernetConnection::ReceivePacket(const uint8_t* packet, int len)
 {
+#ifdef C_AAR
+	last_traffic = SDL_GetTicks();
+#endif
 	get_packet_callback(packet, len);
 }
 
@@ -422,7 +439,7 @@ struct slirp_timer* SlirpEthernetConnection::TimerNew(SlirpTimerCb cb, void *cb_
 
 void SlirpEthernetConnection::TimerFree(struct slirp_timer* timer)
 {
-	std::remove(timers.begin(), timers.end(), timer);
+	timers.remove(timer);
 	delete timer;
 }
 
@@ -456,8 +473,9 @@ void SlirpEthernetConnection::TimersClear()
 
 void SlirpEthernetConnection::PollRegister(int fd)
 {
-#ifdef WIN32
-	/* BUG: Skip this entirely on Win32 as libslirp gives us invalid fds. */
+#if defined(WIN32) || defined(C_AAR)
+	/* BUG: Skip this entirely on Win32 as libslirp gives us invalid fds.
+	 * AAR: slirp_pollfds_fill names all of them again, and a poll call takes 64 at most. */
 	return;
 #endif
 	PollUnregister(fd);
@@ -466,7 +484,7 @@ void SlirpEthernetConnection::PollRegister(int fd)
 
 void SlirpEthernetConnection::PollUnregister(int fd)
 {
-	std::remove(registered_fds.begin(), registered_fds.end(), fd);
+	registered_fds.remove(fd);
 }
 
 void SlirpEthernetConnection::PollsAddRegistered()
@@ -508,8 +526,16 @@ int SlirpEthernetConnection::PollAdd(int fd, int slirp_events)
 
 bool SlirpEthernetConnection::PollsPoll(uint32_t timeout_ms)
 {
+#ifdef C_AAR
+	/* one call takes 64 at most, and nothing here may wait: timeout_ms is always 0 */
+	(void)timeout_ms;
+	for (size_t i = 0; i < polls.size(); i += 64)
+		if (poll(polls.data() + i, std::min(polls.size() - i, (size_t)64), 0) < 0) return false;
+	return true;
+#else
 	int ret = poll(polls.data(), polls.size(), timeout_ms);
 	return (ret > -1);
+#endif
 }
 
 int SlirpEthernetConnection::PollGetSlirpRevents(int idx)
