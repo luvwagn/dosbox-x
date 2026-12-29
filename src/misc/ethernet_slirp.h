@@ -97,6 +97,10 @@ class SlirpEthernetConnection : public EthernetConnection {
 		SlirpConfig config = { 0 }; /*!< Configuration passed to libslirp */
 		SlirpCb slirp_callbacks = { nullptr }; /*!< Callbacks used by libslirp */
 		std::list<struct slirp_timer*> timers; /*!< Stored timers */
+#ifdef C_AAR
+		uint32_t last_poll = 0;    /*!< When the host was asked last (ms), 0: ask now */
+		uint32_t last_traffic = 0; /*!< When the last packet went either way (ms) */
+#endif
 
 		/** The GetPacket callback
 		 * When libslirp has a new packet for us it calls ReceivePacket,
