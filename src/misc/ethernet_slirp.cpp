@@ -129,6 +129,10 @@ void slirp_guest_error(const char* msg, void* opaque)
 int64_t slirp_clock_get_ns(void* opaque)
 {
 	(void)opaque;
+#ifdef C_AAR
+	/* CLOCK_REALTIME is the Amiga's clock, a round trip each time; slirp asks several times a poll */
+	return (int64_t)aar_time_us() * 1000;
+#endif
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	/* if clock_gettime fails we have more serious problems */
