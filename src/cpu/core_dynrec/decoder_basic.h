@@ -177,6 +177,9 @@ static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
 		cache.pages_made++;
 	}
 	if (!cache.free_pages) {
+#if defined(C_AAR)
+		aarpc_drc.pages_recycled++;
+#endif
 		if (cache.used_pages!=decode.page.code) cache.used_pages->ClearRelease();
 		else {
 			// try another page to avoid clearing our source-crosspage

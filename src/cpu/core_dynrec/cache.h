@@ -94,7 +94,9 @@ static uint8_t * cache_code_start_ptr=NULL;
 static uint8_t * cache_code=NULL;
 static uint8_t * cache_code_link_blocks=NULL;
 
-static CacheBlockDynRec * cache_blocks=NULL;
+// the cache block records, made in chunks when first needed
+#define CACHE_BLOCKS_CHUNK	(8*1024)
+static CacheBlockDynRec * cache_blocks[CACHE_BLOCKS/CACHE_BLOCKS_CHUNK]={};
 static CacheBlockDynRec link_blocks[2];		// default linking (specially marked)
 
 
@@ -522,7 +524,12 @@ static CacheBlockDynRec * cache_getblock(void) {
 	if (ret) cache.block.free=ret->cache.next;
 	else {
 		if (cache.block.used>=CACHE_BLOCKS) E_Exit("Ran out of CacheBlocks");
-		ret=&cache_blocks[cache.block.used++];
+		CacheBlockDynRec * &chunk=cache_blocks[cache.block.used/CACHE_BLOCKS_CHUNK];
+		if (!chunk) {
+			chunk=(CacheBlockDynRec*)calloc(CACHE_BLOCKS_CHUNK,sizeof(CacheBlockDynRec));
+			if (!chunk) E_Exit("Allocating cache_blocks has failed");
+		}
+		ret=&chunk[cache.block.used++%CACHE_BLOCKS_CHUNK];
 		ret->link[0].to=(CacheBlockDynRec *)1;
 		ret->link[1].to=(CacheBlockDynRec *)1;
 	}
@@ -581,6 +588,9 @@ static INLINE void *cache_rwtox(void *x);
 
 static CacheBlockDynRec * cache_openblock(void) {
 	CacheBlockDynRec * block=cache.block.active;
+#if defined(C_AAR)
+	aarpc_drc.blocks++;
+#endif
 	// check for enough space in this block
 	Bitu size=block->cache.size;
 	CacheBlockDynRec * nextblock=block->cache.next;
@@ -643,6 +653,9 @@ static void cache_closeblock(void) {
 	// advance the active block pointer
 	if (!block->cache.next || (block->cache.next->cache.start>(cache_code_start_ptr + CACHE_TOTAL - CACHE_MAXSIZE))) {
 //		LOG_MSG("Cache full restarting");
+#if defined(C_AAR)
+		aarpc_drc.fills++;
+#endif
 		cache.block.active=cache.block.first;
 	} else {
 		cache.block.active=block->cache.next;
@@ -700,6 +713,13 @@ static bool cache_initialized = false;
 
 static void cache_ensure_allocation(void) {
 	if (cache_code_start_ptr==NULL) {
+#if defined(C_AAR)
+		// leave memory for the rest of DOSBox-X
+		if (aarpc_drc.want_bytes) cache_total=(Bitu)aarpc_drc.want_bytes;
+		while (cache_total>1024*1024*7 && (aarpc_memory_left()<cache_total+1024*1024*32 ||
+			aarpc_code_left()<cache_total+CACHE_MAXSIZE+PAGESIZE_TEMP)) cache_total=(cache_total-1024*1024)/2;
+		aarpc_drc.bytes=cache_total;
+#endif
         cache_dynamic_common_alloc(CACHE_TOTAL+CACHE_MAXSIZE); /* sets cache_code_start_ptr/cache_code */
  
 		cache_code_link_blocks=cache_code;
@@ -714,7 +734,8 @@ static void cache_reset(void) {
 		// ClearRelease moves the page to the free list
 		while (cache.used_pages) cache.used_pages->ClearRelease();
 
-		memset(cache_blocks,0,sizeof(CacheBlockDynRec)*cache.block.used);
+		for (Bitu i=0;i*CACHE_BLOCKS_CHUNK<cache.block.used;i++)
+			memset(cache_blocks[i],0,sizeof(CacheBlockDynRec)*CACHE_BLOCKS_CHUNK);
 		cache.block.free=nullptr;
 		cache.block.used=0;
 
@@ -757,14 +778,6 @@ static void cache_init(bool enable) {
 		// see if cache is already initialized
 		if (cache_initialized) return;
 		cache_initialized = true;
-		if (cache_blocks == NULL) {
-			// zeroed, and not touched by the host until used
-			cache_blocks=(CacheBlockDynRec*)calloc(CACHE_BLOCKS,sizeof(CacheBlockDynRec));
-			if (!cache_blocks) E_Exit("Allocating cache_blocks has failed");
-			cache.block.free=nullptr;
-			cache.block.used=0;
-		}
-
 		if (cache_code_start_ptr==NULL) {
 			cache_ensure_allocation();
 
@@ -809,10 +822,6 @@ static void cache_close(void) {
 			delete cpage;
 			cache.used_pages=npage;
 		} else break;
-	}
-	if (cache_blocks != NULL) {
-		free(cache_blocks);
-		cache_blocks = NULL;
 	}
 	if (cache_code_start_ptr != NULL) {
 		### care: under windows VirtualFree() has to be used if
