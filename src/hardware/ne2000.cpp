@@ -3,6 +3,8 @@
 #include "dosbox.h"
 #include <string.h>
 #include <stdio.h>
+#include <deque>
+#include <vector>
 #include "logging.h"
 #include "support.h"
 #include "inout.h"
@@ -1571,7 +1573,27 @@ static void NE2000_TX_Event(Bitu val) {
 	theNE2kDevice->tx_timer();
 }
 
+/* Packets that wait for room in the card's ring (8 or 16 KB). Dropping them, as a real card
+ * does, makes TCP stop until it sends them again, and a backend like slirp hands over a whole
+ * window at once. */
+static std::deque<std::vector<uint8_t>> ne2k_waiting;
+static const size_t ne2k_waiting_max = 128;
+
+/* no room now, but there will be: the card runs and has packets to hand over */
+static bool NE2000_RingFull(int len) {
+	const auto &s = theNE2kDevice->s;
+	if (s.CR.stop || s.page_start == 0) return false;
+	const int pages = (len + 4 + 4 + 255) / 256, size = s.page_stop - s.page_start;
+	int avail = s.bound_ptr - s.curr_page;
+	if (avail <= 0) avail += size;
+	return avail <= pages && pages < size;
+}
+
 static void NE2000_Poller(void) {
+	while (!ne2k_waiting.empty() && !NE2000_RingFull((int)ne2k_waiting.front().size())) {
+		theNE2kDevice->rx_frame(ne2k_waiting.front().data(), (unsigned)ne2k_waiting.front().size());
+		ne2k_waiting.pop_front();
+	}
 	ethernet->GetPackets([](const uint8_t* packet, int len) {
 		//LOG_MSG("NE2000: Received %d bytes", header->len);
 
@@ -1587,6 +1609,10 @@ static void NE2000_Poller(void) {
 # endif
 #endif
 
+		if (!ne2k_waiting.empty() || NE2000_RingFull(len)) {
+			if (ne2k_waiting.size() < ne2k_waiting_max) ne2k_waiting.emplace_back(packet, packet + len);
+			return;
+		}
 		theNE2kDevice->rx_frame(packet, len);
 	});
 }
