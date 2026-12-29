@@ -1594,6 +1594,21 @@ static void NE2000_Poller(void) {
 		theNE2kDevice->rx_frame(ne2k_waiting.front().data(), (unsigned)ne2k_waiting.front().size());
 		ne2k_waiting.pop_front();
 	}
+	/* A driver may take only some packets per interrupt (Linux: 10) and count on the next
+	 * packet for another one, which cannot come into a full ring: remind it. */
+	static unsigned still = 0;
+	static int last_bound = -1;
+	if (ne2k_waiting.empty() || theNE2kDevice->s.bound_ptr != last_bound) {
+		last_bound = theNE2kDevice->s.bound_ptr;
+		still = 0;
+	} else if (++still >= 3) {
+		still = 0;
+		theNE2kDevice->s.ISR.pkt_rx = 1;
+		if (theNE2kDevice->s.IMR.rx_inte) {
+			PIC_DeActivateIRQ((unsigned int)theNE2kDevice->s.base_irq);
+			PIC_ActivateIRQ((unsigned int)theNE2kDevice->s.base_irq);
+		}
+	}
 	ethernet->GetPackets([](const uint8_t* packet, int len) {
 		//LOG_MSG("NE2000: Received %d bytes", header->len);
 
