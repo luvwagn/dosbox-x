@@ -436,6 +436,8 @@ extern bool DOSBox_Paused(), isDBCSCP(), InitCodePage();
 #include "aar_prof.h" /* dosbox-x-aar platform glue: -aarprof */
 #define AARPROF_BEGIN(t) uint64_t t = aarprof_begin()
 #define AARPROF_END(sec, t) aarprof_end(sec, t)
+#include "aar_sched.h"
+#include <aar/app.h>
 #else
 #define AARPROF_BEGIN(t) do { } while (0)
 #define AARPROF_END(sec, t) do { } while (0)
@@ -615,6 +617,77 @@ static Bitu Normal_Loop(void) {
 	return 0;
 }
 
+#ifdef C_AAR
+/* cycles=max for a slow host. DOSBox-X's own control looks at 250 ms at a time, goes up by at most
+ * half of what is missing, and cuts the cycles to a third after a single pause of more than 15 ms.
+ * On a slow host such pauses come all the time (the host reading the disk image, a screen mode
+ * being set, a lot of new code to translate), and the machine then sleeps while the guest has work.
+ * This one looks at 40 ms at a time, leaves the time spent reading and writing disk images out, and
+ * goes to the speed measured in one step (half to twice the one before). The cycles that I/O delays
+ * take cost the host nothing, so they count as time to be filled, unlike those given away by HLT. */
+static struct {
+    uint64_t start_us, slept_us, block_us;
+    int64_t ticks, cycles, removed;    /* emulated ms; cycles they had; of these given away by HLT */
+    int64_t s_cycles, s_removed;       /* the same since the last sleep, for the counters */
+} aar_win;
+
+static void aar_sched_ran(uint32_t ticks) {
+    const int64_t removed = CPU_HaltedCycles;
+    CPU_HaltedCycles = 0;
+    aar_win.ticks += ticks;
+    aar_win.cycles += (int64_t)CPU_CycleMax * ticks;
+    aar_win.removed += removed;
+    aar_win.s_cycles += (int64_t)CPU_CycleMax * ticks;
+    aar_win.s_removed += removed;
+    aarpc_sched.cycles = (int64_t)CPU_CycleMax;
+}
+
+static void aar_sched_slept(uint64_t us) {
+    double idle = aar_win.s_cycles > 0 ? (double)aar_win.s_removed / (double)aar_win.s_cycles : 1.0;
+    if (idle < 0) idle = 0;
+    if (idle > 1) idle = 1;
+    aarpc_sched.sleep_idle_us += (uint64_t)((double)us * idle);
+    aarpc_sched.sleep_busy_us += (uint64_t)((double)us * (1.0 - idle));
+    aar_win.s_cycles = aar_win.s_removed = 0;
+    aar_win.slept_us += us;
+}
+
+static void aar_sched_adjust(void) {
+    const uint64_t now = aar_time_us();
+    const uint64_t passed = now - aar_win.start_us;
+    if (aar_win.ticks < 40 && passed < 60000) return;
+    if (aar_win.ticks > 0 && aar_win.cycles > 0 && passed < 2000000) {
+        const uint64_t away = aar_win.slept_us + (aarpc_block_us - aar_win.block_us);
+        const double busy = passed > away ? (double)(passed - away) : 1.0;
+        const double load = busy / ((double)aar_win.ticks * 1000.0) * 100.0 / (double)CPU_CyclePercUsed * 1.1;
+        double idle = (double)aar_win.removed / (double)aar_win.cycles;
+        if (idle < 0) idle = 0;
+        if (idle > 1) idle = 1;
+        double f = 0.98 * (1.0 - idle) / load;
+        /* mostly idle: the time goes to other things than the cycles, so go down only if it is too much */
+        if (f < 1.0 && idle > 0.25) f = load > 0.98 ? 0.98 / load : 1.0;
+        if (f > 2.0) f = 2.0;
+        if (f < 0.5) f = 0.5;
+        if (f < 0.75) aarpc_sched.cuts++;
+        double cmax = (double)CPU_CycleMax * f;
+        if (cmax < (double)CPU_CyclesFloor()) cmax = (double)CPU_CyclesFloor();
+        const double top = CPU_CycleLimit > 0 ? (double)CPU_CycleLimit : 2000000.0;
+        if (cmax > top) cmax = top;
+        if (f < 0.98 || f > 1.02) {
+            RDTSC_rebase();
+            CPU_CycleMax = (cpu_cycles_count_t)cmax;
+        }
+    }
+    CPU_IODelayRemoved = 0;
+    ticksDone = 0;
+    ticksScheduled = 0;
+    aar_win.start_us = now;
+    aar_win.block_us = aarpc_block_us;
+    aar_win.slept_us = 0;
+    aar_win.ticks = aar_win.cycles = aar_win.removed = 0;
+}
+#endif
+
 void increaseticks() { //Make it return ticksRemain and set it in the function above to remove the global variable.
     static int32_t lastsleepDone = -1;
     static Bitu sleep1count = 0;
@@ -630,10 +703,21 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
     }
     uint32_t ticksNew = GetTicks();
     ticksScheduled += ticksAdded;
+#ifdef C_AAR
+    aar_sched_ran(ticksAdded);
+#endif
 
     if (ticksNew <= ticksLast) { //lower should not be possible, only equal.
         ticksAdded = 0;
 
+#ifdef C_AAR
+        const uint64_t aar_slept = aar_time_us();
+        if (aarpc_sched.mode == 1) {
+            wrap_delay(1);
+            aar_sched_slept(aar_time_us() - aar_slept);
+            return;
+        }
+#endif
         if (!CPU_CycleAutoAdjust || CPU_SkipCycleAutoAdjust || sleep1count < 3) {
             wrap_delay(1);
         }
@@ -649,6 +733,9 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
             sleepindex %= sizeof(sleeppattern) / sizeof(sleeppattern[0]);
         }
         int32_t timeslept = (int32_t)(GetTicks() - ticksNew);
+#ifdef C_AAR
+        aar_sched_slept(aar_time_us() - aar_slept);
+#endif
         // Count how many times in the current block (of 250 ms) the time slept was 1 ms
         if (CPU_CycleAutoAdjust && !CPU_SkipCycleAutoAdjust && timeslept == 1) sleep1count++;
         lastsleepDone = ticksDone;
@@ -677,6 +764,9 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
     ticksLast = ticksNew;
     ticksDone += (int32_t)ticksRemain;
     if (ticksRemain > 20) {
+#ifdef C_AAR
+        aarpc_sched.lost_ms += ticksRemain - 20;
+#endif
         ticksRemain = 20;
     }
     ticksAdded = ticksRemain;
@@ -684,6 +774,12 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
     // Is the system in auto cycle mode guessing? If not just exit. (It can be temporarily disabled)
     if (!CPU_CycleAutoAdjust || CPU_SkipCycleAutoAdjust)
         return;
+#ifdef C_AAR
+    if (aarpc_sched.mode == 1) {
+        aar_sched_adjust();
+        return;
+    }
+#endif
 
     if (ticksScheduled >= 250 || ticksDone >= 250 || (ticksAdded > 15 && ticksScheduled >= 5)) {
         if (ticksDone < 1) ticksDone = 1; // Protect against div by zero
@@ -763,6 +859,9 @@ void increaseticks() { //Make it return ticksRemain and set it in the function a
            but do not reset the scheduled/done ticks to take them into
            account during the next auto cycle adjustment */
         RDTSC_rebase();
+#ifdef C_AAR
+        aarpc_sched.cuts++;
+#endif
         CPU_CycleMax = (std::max)(CPU_CycleMax / 3,(std::min)(CPU_CycleMax,(cpu_cycles_count_t)CPU_CyclesFloor()));
         if (CPU_CycleMax < CPU_CYCLES_LOWER_LIMIT)
             CPU_CycleMax = CPU_CYCLES_LOWER_LIMIT;

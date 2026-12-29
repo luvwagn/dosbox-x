@@ -89,6 +89,9 @@ static void dyn_idle_skip(void) {
 	if (CPU_Cycles<=0) return;
 	if (GETFLAG(TF)) return;
 	if (PIC_IRQCheck && GETFLAG(IF)) return;
+#ifdef C_AAR
+	CPU_HaltedCycles+=CPU_Cycles;
+#endif
 	CPU_IODelayRemoved+=CPU_Cycles;				// as HLT: not CPU time for cycles=max
 	CPU_Cycles=0;
 }

@@ -68,6 +68,9 @@ extern cpu_cycles_count_t CPU_CycleMax;
 extern cpu_cycles_count_t CPU_OldCycleMax;
 extern cpu_cycles_count_t CPU_CyclePercUsed;
 extern cpu_cycles_count_t CPU_CycleLimit;
+#ifdef C_AAR
+extern int64_t CPU_HaltedCycles;
+#endif
 extern cpu_cycles_count_t CPU_IODelayRemoved;
 extern cpu_cycles_count_t CPU_CyclesSet;
 extern unsigned char CPU_AutoDetermineMode;

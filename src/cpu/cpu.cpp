@@ -269,6 +269,9 @@ cpu_cycles_count_t CPU_CycleUp = 0;
 cpu_cycles_count_t CPU_CycleDown = 0;
 cpu_cycles_count_t CPU_CyclesSet = 3000;
 cpu_cycles_count_t CPU_IODelayRemoved = 0;
+#ifdef C_AAR
+int64_t CPU_HaltedCycles = 0;	/* the part of it that HLT and idle loops gave away */
+#endif
 char core_mode[16];
 CPU_Decoder * cpudecoder;
 bool CPU_CycleAutoAdjust = false;
@@ -3860,6 +3863,9 @@ Bits HLT_Decode(void) {
 	if (reg_eip!=cpu.hlt.eip || SegValue(cs) != cpu.hlt.cs) {
 		cpudecoder=cpu.hlt.old_decoder;
 	} else {
+#ifdef C_AAR
+		CPU_HaltedCycles += CPU_Cycles;
+#endif
 		CPU_IODelayRemoved += CPU_Cycles;
 		CPU_Cycles=0;
 	}
@@ -3988,6 +3994,9 @@ void CPU_HLT(uint32_t oldeip) {
 	if (cpudecoder == &HLT_Decode) E_Exit("CPU_HLT attempted to set HLT_Decode while CPU decoder already HLT_Decode.\n\nIf you see this message while installing FreeDOS, please use the normal CPU core.");
 
 	reg_eip=oldeip;
+#ifdef C_AAR
+	CPU_HaltedCycles += CPU_Cycles;
+#endif
 	CPU_IODelayRemoved += CPU_Cycles;
 	CPU_Cycles=0;
 	cpu.hlt.cs=SegValue(cs);
