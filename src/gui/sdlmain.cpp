@@ -382,6 +382,20 @@ void MAPPER_CheckEvent(SDL_Event * event), MAPPER_CheckKeyboardLayout(), MAPPER_
 bool isDBCSCP(), InitCodePage();
 
 SDL_Block sdl;
+
+#if defined(C_AAR)
+/* An AAR display is a screen of its own, with nothing to point at but the DOSBox-X
+ * menu bar. So with autolock=false, where a click does not capture the mouse either,
+ * the host's pointer stays hidden (the [sdl] section's setup hides it) and the requests below
+ * to show it, made while the DOS program does not use the mouse, are ignored. The mapper
+ * and the configuration tool ask for it themselves (sdl_mapper.cpp, sdl_gui.cpp). */
+static int AAR_ShowCursor(int toggle) {
+    if (toggle == SDL_ENABLE && !sdl.mouse.autoenable && !mainMenu.isVisible())
+        return SDL_ShowCursor(SDL_QUERY);
+    return SDL_ShowCursor(toggle);
+}
+#define SDL_ShowCursor AAR_ShowCursor
+#endif
 Bitu frames = 0;
 unsigned int page=0;
 unsigned int hostkeyalt=0;
