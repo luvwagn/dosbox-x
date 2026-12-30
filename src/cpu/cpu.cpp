@@ -1550,6 +1550,10 @@ static bool CPU_SwitchTask(Bitu new_tss_selector,TSwitchType tstype,uint32_t old
 }
 
 /* whether the current code gets an exception if it accesses the port: by IOPL and the I/O permission bitmap of the TSS */
+Bits CPU_DelayCyclesLarge(const int64_t product,const int32_t div) {
+	return (Bits)(product / div);
+}
+
 bool CPU_IO_IsTrapped(Bitu port,Bitu size) {
 	bool trapped=false;
 	if (cpu.pmode && ((GETFLAG_IOPL<cpu.cpl) || GETFLAG(VM))) {

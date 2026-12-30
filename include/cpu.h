@@ -88,6 +88,17 @@ static INLINE int32_t CPU_CyclesFloor(void) {
 	return (CPU_CyclesFloorHook != NULL) ? CPU_CyclesFloorHook() : CPU_CyclesAutoFloor();
 }
 
+/* CPU_CycleMax * ns * mul / div, for the delays of port and video memory accesses. The product needs 64
+ * bits above some 700000 cycles. On 32-bit hosts a 64-bit division is a slow library call, and these run
+ * for each access: the rare large product goes to a function of its own, so that the callers stay small. */
+Bits CPU_DelayCyclesLarge(const int64_t product,const int32_t div);
+static INLINE Bits CPU_DelayCycles(const int ns,const int mul,const int32_t div) {
+	const int64_t p = (int64_t)CPU_CycleMax * (ns * mul);
+	if (sizeof(Bits) > 4) return (Bits)(p / div);
+	if (GCC_UNLIKELY(p != (int64_t)((int32_t)p))) return CPU_DelayCyclesLarge(p,div);
+	return (Bits)((int32_t)p / div);
+}
+
 extern cpu_cycles_count_t CPU_CycleLimit;
 #ifdef C_AAR
 extern int64_t CPU_HaltedCycles;

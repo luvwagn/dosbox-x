@@ -150,7 +150,7 @@ static struct DynDecodeDynRec {
 static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
 	uint8_t rdval;
 	//Ensure page contains memory:
-	if (GCC_UNLIKELY(PAGING_CheckFetch((LinearPt)lin_addr,true))) return true;
+	if (GCC_UNLIKELY(do_nxe) && PAGING_CheckFetch((LinearPt)lin_addr,true)) return true;
 	if (GCC_UNLIKELY(mem_readb_checked((PhysPt)lin_addr,&rdval))) return true;
 
 	PageHandler * handler=get_tlb_readhandler((PhysPt)lin_addr);

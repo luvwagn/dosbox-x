@@ -80,23 +80,29 @@ uint32_t tandy_128kbase = 0x80000;
 int vga_memio_delay_ns = 1000;
 bool vga_memio_lfb_delay = false;
 
-void VGAMEM_USEC_read_delay() {
-	VGA_MemReadCount++;
-	if (vga_memio_delay_ns > 0) {
-		Bits delaycyc = (Bits)(((int64_t)CPU_CycleMax * vga_memio_delay_ns) / 1000000); /* Bits has 32 bits on 32-bit hosts */
+static void GCC_ATTRIBUTE(noinline) VGAMEM_read_delay_on() {
+	Bits delaycyc = (Bits)(((int64_t)CPU_CycleMax * vga_memio_delay_ns) / 1000000); /* Bits has 32 bits on 32-bit hosts */
 //		if(GCC_UNLIKELY(CPU_Cycles < 3*delaycyc)) delaycyc = 0; //Else port access will set cycles to 0. which might trigger problem with games which read 16 bit values
-		CPU_Cycles -= delaycyc;
-		CPU_IODelayRemoved += delaycyc;
-	}
+	CPU_Cycles -= delaycyc;
+	CPU_IODelayRemoved += delaycyc;
 }
 
-void VGAMEM_USEC_write_delay() {
-	if (vga_memio_delay_ns > 0) {
-		Bits delaycyc = (Bits)(((int64_t)CPU_CycleMax * vga_memio_delay_ns * 3) / (1000000 * 4));
+/* the delay is off by default: its code stays out of the handlers, which run for each access */
+static inline void VGAMEM_USEC_read_delay() {
+	VGA_MemReadCount++;
+	if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_read_delay_on();
+}
+
+static void GCC_ATTRIBUTE(noinline) VGAMEM_write_delay_on() {
+	Bits delaycyc = (Bits)(((int64_t)CPU_CycleMax * vga_memio_delay_ns * 3) / (1000000 * 4));
 //		if(GCC_UNLIKELY(CPU_Cycles < 3*delaycyc)) delaycyc = 0; //Else port access will set cycles to 0. which might trigger problem with games which read 16 bit values
-		CPU_Cycles -= delaycyc;
-		CPU_IODelayRemoved += delaycyc;
-	}
+	CPU_Cycles -= delaycyc;
+	CPU_IODelayRemoved += delaycyc;
+}
+
+/* the delay is off by default: its code stays out of the handlers, which run for each access */
+static inline void VGAMEM_USEC_write_delay() {
+	if (GCC_UNLIKELY(vga_memio_delay_ns > 0)) VGAMEM_write_delay_on();
 }
 
 template <class baseLFBHandler> class VGA_SlowLFBHandler : public baseLFBHandler {

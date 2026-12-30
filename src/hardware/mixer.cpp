@@ -636,13 +636,15 @@ inline bool MixerChannel::runSampleInterpolation(const Bitu upto) {
     if (msbuffer_o >= upto)
         return false;
 
+    int32_t * const rawbuf = raw.empty() ? NULL : &raw[0]; /* the loops run for each sample of each channel */
+
     while (freq_fslew < freq_d) {
         int sample = last[0] + interpolateDelta(delta[0], freq_fslew, freq_d);
         msbuffer[msbuffer_o][0] = sample * volmul[0];
-        if (!raw.empty()) raw[msbuffer_o * 2] = sample;
+        if (rawbuf) rawbuf[msbuffer_o * 2] = sample;
         sample = last[1] + interpolateDelta(delta[1], freq_fslew, freq_d);
         msbuffer[msbuffer_o][1] = sample * volmul[1];
-        if (!raw.empty()) raw[msbuffer_o * 2 + 1] = sample;
+        if (rawbuf) rawbuf[msbuffer_o * 2 + 1] = sample;
 
         freq_f += freq_n;
         freq_fslew += freq_nslew;
@@ -655,9 +657,9 @@ inline bool MixerChannel::runSampleInterpolation(const Bitu upto) {
     while (freq_f < freq_d) {
         msbuffer[msbuffer_o][0] = current[0] * volmul[0];
         msbuffer[msbuffer_o][1] = current[1] * volmul[1];
-        if (!raw.empty()) {
-            raw[msbuffer_o * 2] = current[0];
-            raw[msbuffer_o * 2 + 1] = current[1];
+        if (rawbuf) {
+            rawbuf[msbuffer_o * 2] = current[0];
+            rawbuf[msbuffer_o * 2 + 1] = current[1];
         }
 
         freq_f += freq_n;
