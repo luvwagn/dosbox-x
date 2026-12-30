@@ -221,6 +221,19 @@ uint8_t CALLBACK_Allocate(void) {
 	return 0;
 }
 
+/* The highest free callback, for additions: the callbacks allocated after it keep their numbers,
+ * which save states have in memory. */
+uint8_t CALLBACK_AllocateLast(void) {
+	for (unsigned int i=CB_MAX-1u;i != 0;i--) {
+		if (CallBack_Handlers[i]==&illegal_handler) {
+			CallBack_Handlers[i]=nullptr;
+			return (uint8_t)i;
+		}
+	}
+	E_Exit("CALLBACK:Can't allocate handler.");
+	return 0;
+}
+
 void CALLBACK_DeAllocate(Bitu in) {
     assert(in != 0);
     assert(in < CB_MAX);
@@ -346,7 +359,10 @@ static Bitu default_handler(void) {
 	return CBRET_NONE;
 }
 
+bool DOS_FinishLostCall(void);
+
 static Bitu stop_handler(void) {
+	if (DOS_FinishLostCall()) return CBRET_NONE;
 	return CBRET_STOP;
 }
 
@@ -858,6 +874,21 @@ Bitu CALLBACK_SetupExtra(Bitu callback, Bitu type, PhysPt physAddress, bool use_
 		if (use_cb) CALLBACK_WriteInstr(physAddress+0x08,callback);	//Callback instruction
 		phys_writeb(physAddress+0x08+CALLBACK_InstrLength(),(uint8_t)0xCF);	//An IRET Instruction
 		return 0x09+CALLBACK_InstrLength();
+	case CB_IRQ13: {	// FPU exception, int75, without a callback instruction
+		static const uint8_t code[] = {
+			0x50,			// push ax
+			0x30, 0xc0,		// xor al, al
+			0xe6, 0xf0,		// out 0xF0, al		lowers IRQ 13
+			0xb0, 0x20,		// mov al, 0x20
+			0xe6, 0xa0,		// out 0xA0, al
+			0xe6, 0x20,		// out 0x20, al
+			0x58,			// pop ax
+			0xcd, 0x02,		// int 0x02
+			0xcf			// iret
+		};
+		for (const uint8_t b : code) phys_writeb(physAddress++,b);
+		return sizeof(code);
+	}
 	default:
 		E_Exit("CALLBACK:Setup:Illegal type %u",(unsigned int)type);
 	}

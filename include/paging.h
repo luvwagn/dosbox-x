@@ -42,6 +42,8 @@ static const Bitu MEMMASK_ISA_20BIT = 0x000000FFU; /* ISA 20-bit decode (20 - 12
 static const Bitu MEMMASK_ISA_24BIT = 0x00000FFFU; /* ISA 24-bit decode (24 - 12 = 12) */
 static const Bitu MEMMASK_FULL      = 0x000FFFFFU; /* full 32-bit decode (32 - 12 = 20) */
 
+extern bool do_pse,do_pae;	/* CR4.PSE, CR4.PAE */
+extern bool do_nxe;		/* EFER.NXE: bit 63 of the page table entries of PAE is NX (no execute) */
 extern uint8_t enable_pse_extmask;
 
 /* WARNING: Will only produce a correct result if 'x' is a nonzero power of two.
@@ -252,6 +254,12 @@ void PAGING_DebugSetPages(const uint32_t *pages,unsigned int count);
 
 Bitu PAGING_GetDirBase(void);
 void PAGING_SetDirBase(Bitu cr3);
+bool PAGING_CheckPDPTEs(uint32_t cr3);	/* false: MOV to a control register, or a task switch, is #GP */
+void PAGING_LoadPDPTEs(void);		/* from memory at CR3 */
+uint64_t PAGING_ReadEntry64(const PhysPt64 addr);
+void PAGING_WriteEntry(const PhysPt64 addr,const uint32_t low);	/* the low half: accessed, dirty */
+bool PAGING_LongTranslate(const uint64_t lin,uint64_t &phys);	/* long mode, see cpu_state.h */
+bool PAGING_GetEntries(LinearPt lin_addr,uint64_t &dir,uint64_t &table,bool &large);
 void PAGING_InitTLB(void);
 void PAGING_ClearTLB(void);
 /* page faults whose handler runs in a nested loop (see PAGING_NewPageFault()) */
@@ -286,12 +294,12 @@ static constexpr tlbentry_t PHYSPAGE_ACCESS_BITS = bitop::bitcount2masklsb<2u,PH
 /* bit 29: dirty bit */
 static constexpr tlbentry_t PHYSPAGE_DIRTY_SHIFT = tlbentry_bits - 3u;
 static constexpr tlbentry_t PHYSPAGE_DIRTY = bitop::bit2mask<PHYSPAGE_DIRTY_SHIFT,tlbentry_t>();
-/* bits 28: not defined */
+/* bit 28: no execute */
+static constexpr tlbentry_t PHYSPAGE_NX_SHIFT = tlbentry_bits - 4u;
+static constexpr tlbentry_t PHYSPAGE_NX = bitop::bit2mask<PHYSPAGE_NX_SHIFT,tlbentry_t>();
 /* bits 27-0: physical page. 40-bit addresses, that's as far as we can go, and the limits of PSE anyway */
-static constexpr tlbentry_t PHYSPAGE_ADDR =
-	build_memlimit_32bit() ?
-		bitop::bitcount2masklsb<20,0,tlbentry_t>() : /* 32-bit builds limited to 1GB no point emulating past 4GB (20+12) = 32 */
-		bitop::bitcount2masklsb<28,0,tlbentry_t>();  /* 64-bit builds allowed up to 1TB (28+12) = 40 */
+/* 32-bit builds too: they have no memory above 4GB (28+12 = 40), but an address there must not wrap to low memory */
+static constexpr tlbentry_t PHYSPAGE_ADDR = bitop::bitcount2masklsb<28,0,tlbentry_t>();
 
 struct X86_PageEntryBlock{ // Page Table Entry, though it keeps the PageEntryBlock name to avoid breaking all this code
 #ifdef WORDS_BIGENDIAN
@@ -451,6 +459,8 @@ struct PagingBlock {
 	uint32_t	firstmb[LINK_START]; /* does not use flags and does not reach beyond 1MB, does not need more than 32 bits */
 	bool		enabled;
 	bool		wp;
+	uint64_t	pdpte[4];	/* with PAE: the CPU's copy of the page directory pointers, see PAGING_LoadPDPTEs() */
+	bool		pdpte_valid;	/* false: read them from memory when they are needed */
 };
 
 extern PagingBlock paging; 
@@ -480,6 +490,20 @@ bool mem_unalignedwrited_checked(const LinearPt address,uint32_t const val);
 /* raise (or with prepare_only, prepare) the page fault a write to lin_addr would cause, without
  * writing. For writes that cross a page boundary, see paging.cpp */
 bool PAGING_CheckWritable(const LinearPt lin_addr,const bool prepare_only);
+
+/* raise (or with prepare_only, prepare: then it returns true) the page fault that fetching an instruction byte from
+ * lin_addr would cause, with NX (no execute) enabled */
+bool PAGING_CheckFetch(const LinearPt lin_addr,const bool prepare_only);
+
+/* The same for the len bytes at lin_addr. The cores call this when they fetch without knowing that the page is a code
+ * page. Other faults than those of NX come from the read that follows. */
+static INLINE void PAGING_FetchNX(const LinearPt lin_addr,const unsigned int len) {
+	if (GCC_UNLIKELY(do_nxe) && do_pae && paging.enabled) {
+		PAGING_CheckFetch(lin_addr,false);
+		const LinearPt last = lin_addr + len - 1u;
+		if (((lin_addr ^ last) & ~(LinearPt)0xFFFu) != 0) PAGING_CheckFetch(last & ~(LinearPt)0xFFFu,false);
+	}
+}
 
 /* The normal core's instruction fetch cache: the read TLB entry of the code page it last fetched from
  * (host address = paging_fetch_host + linear address). Every change of the read TLB invalidates it. */

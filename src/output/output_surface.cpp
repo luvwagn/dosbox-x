@@ -691,6 +691,7 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
 
             if (mustLock) SDL_UnlockSurface(sdl.surface);
             if (!menu.hidecycles && !sdl.desktop.fullscreen) frames++;
+            GFX_MenuOverlay overlay;
 #if defined(C_SDL2)
             SDL_UpdateWindowSurface(sdl.window);
 #else
@@ -720,6 +721,7 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
 
         if (mustLock) SDL_UnlockSurface(sdl.surface);
         if (!menu.hidecycles && !sdl.desktop.fullscreen) frames++;
+        GFX_MenuOverlay overlay;
 #if defined(C_SDL2)
         SDL_UpdateWindowSurfaceRects(sdl.window, sdl.updateRects, 1);
 #else
@@ -741,6 +743,7 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
             if (changedLines && (changedLines[0] == sdl.draw.height))
                 return;
             if (!menu.hidecycles && !sdl.desktop.fullscreen) frames++;
+            GFX_MenuOverlay overlay;
 #if defined(C_SDL2)
             SDL_UpdateWindowSurface(sdl.window);
 #else
@@ -748,6 +751,7 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
 #endif
         }
         else if (sdl.must_redraw_all) {
+            GFX_MenuOverlay overlay;
 #if defined(C_SDL2)
             if (changedLines != NULL) SDL_UpdateWindowSurface(sdl.window);
 #else
@@ -775,6 +779,7 @@ void OUTPUT_SURFACE_EndUpdate(const uint16_t *changedLines)
                 index++;
             }
             if (rectCount) {
+                GFX_MenuOverlay overlay;
 #if defined(C_SDL2)
                 SDL_UpdateWindowSurfaceRects(sdl.window, sdl.updateRects, (int)rectCount);
 #else

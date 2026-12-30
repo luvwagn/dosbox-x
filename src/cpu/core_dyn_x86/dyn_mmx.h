@@ -9,9 +9,24 @@ static void MMX_LOAD_64(PhysPt addr) {
 	mmxtmp.ud.d1 = mem_readd(addr + 4);
 }
 
-static void MMX_STORE_64(PhysPt addr) {
+/* true if it changed the code of the running block: the normal core does the store once more */
+static bool MMX_STORE_64(PhysPt addr) {
 	mem_writed(addr, mmxtmp.ud.d0);
 	mem_writed(addr + 4, mmxtmp.ud.d1);
+	if (GCC_LIKELY(cache.block.running->page.handler != nullptr)) return false;
+	cpu.exception.which = SMC_CURRENT_BLOCK;
+	return true;
+}
+#endif
+
+#if C_TARGETCPU != X86_64
+/* the segment limit check of the memory access functions for an 8-byte operand in C */
+static void dyn_mmx_seglimit_check(const bool write) {
+	if (!decode.ea_check || !do_seg_limits) return;
+	gen_protectflags();
+	gen_call_function((void*)&dyn_seglimit_slow, "%Dd%Id", DREG(EA),
+		(uint32_t)decode.ea_seg | (8u << 8u) | (write ? 0x10000u : 0u));
+	dyn_check_bool_exception_al();
 }
 #endif
 
@@ -51,6 +66,7 @@ static void dyn_mmx_load_tmp64(void) {
 	gen_releasereg(DREG(TMPB));
 	decode.ea_check=ea_check;
 #else
+	dyn_mmx_seglimit_check(false);
 	dyn_call_function_pagefault_check((void*)&MMX_LOAD_64, "%Ddr", DREG(EA));
 #endif
 }
@@ -68,7 +84,9 @@ static void dyn_mmx_store_tmp64(void) {
 	gen_releasereg(DREG(TMPW));
 	decode.ea_check=ea_check;
 #else
+	dyn_mmx_seglimit_check(true);
 	dyn_call_function_pagefault_check((void*)&MMX_STORE_64, "%Ddr", DREG(EA));
+	dyn_check_bool_exception_al();
 #endif
 }
 
@@ -124,7 +142,8 @@ static void dyn_mmx_op(Bitu op) {
 	if (decode.modrm.mod < 3) {
 		dyn_fill_ea();
         //dyn_call_function_pagefault_check((void*)&gen_mmx_op, "%I%I%I%Ddr", op, decode.modrm.val, imm, DREG(EA));
-		dyn_mmx_load_tmp64();
+		if (op >= 0x60 && op <= 0x62) dyn_mmx_load_tmp32(); /* PUNPCKLBW/WD/DQ read 4 bytes */
+		else dyn_mmx_load_tmp64();
 		dyn_mmx_mem(op);
 	} else {
         //if ((op == 0x71) || (op == 0x72) || (op == 0x73)) decode_fetchb_imm(imm);
@@ -223,3 +242,114 @@ static void dyn_mmx_emms() {
     //gen_call_function((void*)&setFPUTagEmpty, "");
 	cache_addw(0x770F);
 }
+
+/* 3DNow! (AMD K6-2): the byte after the operands, or -1 if the instruction goes on in the next page. That is
+ * looked up before anything is translated, the normal core raises #UD for bytes that are no instruction */
+static int dyn_3dnow_suffix(void) {
+	if (decode.page.index >= 4096) return -1;
+	const uint8_t modrm = mem_readb(decode.code);
+	const uint8_t mod = modrm >> 6u,rm = modrm & 7u;
+	unsigned int n = 1;
+	if (mod != 3) {
+		if (decode.big_addr) {
+			if (rm == 4) {
+				if (decode.page.index + 1u >= 4096) return -1;
+				if (mod == 0 && (mem_readb(decode.code + 1u) & 7u) == 5) n += 4;
+				n++;
+			}
+			else if (mod == 0 && rm == 5) n += 4;
+			if (mod == 1) n++;
+			else if (mod == 2) n += 4;
+		}
+		else {
+			if (mod == 0 && rm == 6) n += 2;
+			else n += mod;
+		}
+	}
+	if (decode.page.index + n >= 4096) return -1;
+	return mem_readb(decode.code + n);
+}
+
+static uint64_t mmx3dnow_dest;
+
+static void dyn_3dnow_call(const uint32_t suffix) {
+	AMD3DNow((uint8_t)suffix,mmx3dnow_dest,mmxtmp.q);
+}
+
+// 0F 0F - 3DNow! mm, mm/m64
+static void dyn_mmx_3dnow(void) {
+	dyn_get_modrm();
+
+	if (decode.modrm.mod < 3) {
+		dyn_fill_ea();
+		dyn_mmx_load_tmp64();
+	}
+	else {
+		dyn_mmx_mem(0x7F,decode.modrm.rm); // movq mmxtmp, mm
+	}
+	const uint8_t suffix = decode_fetchb();
+	dyn_mmx_mem(0x7F,decode.modrm.reg,&mmx3dnow_dest);
+	gen_call_function((void*)&dyn_3dnow_call,"%Id",(uint32_t)suffix);
+	dyn_mmx_mem(0x6F,decode.modrm.reg,&mmx3dnow_dest);
+}
+
+#if C_TARGETCPU == X86_64
+/* The MMX instructions that came with SSE (Pentium III), without a prefix: every x86-64 host has them. Is this one
+ * (0F op) translated by dyn_mmx_sse? Not PINSRW from memory, forms that are #UD, and a ModR/M byte in the next page. */
+static bool dyn_mmx_sse_translated(Bitu op) {
+	if (CPU_ArchitectureType < CPU_ARCHTYPE_PENTIUMIII || decode.page.index >= 4096) return false;
+	const bool reg_form = mem_readb(decode.code) >= 0xc0;
+	switch (op) {
+		case 0x70: case 0xda: case 0xde: case 0xe0: case 0xe3: case 0xe4: case 0xea: case 0xee: case 0xf6:
+			return true;
+		case 0xc4: case 0xc5: case 0xd7:
+			return reg_form;
+		case 0xe7:
+			return !reg_form;
+		default:
+			return false;
+	}
+}
+
+static void dyn_mmx_sse(Bitu op) {
+	const uint16_t host_op = (uint16_t)(0x0F | (op << 8));
+	uint8_t imm;
+	DynReg * dst;
+	switch (op) {
+		case 0x70:	/* PSHUFW mm, mm/m64, imm8 */
+			dyn_get_modrm();
+			if (decode.modrm.mod < 3) {
+				dyn_fill_ea();
+				dyn_mmx_load_tmp64();
+				imm = decode_fetchb();
+				opcode((int)decode.modrm.reg).setimm(imm,1).setabsaddr(&mmxtmp).Emit16(host_op);
+			}
+			else dyn_mmx_shift_imm8((uint8_t)op);
+			break;
+		case 0xc4:	/* PINSRW mm, r32, imm8 */
+			dyn_get_modrm();
+			imm = decode_fetchb();
+			opcode((int)decode.modrm.reg).setimm(imm,1).setrm(FindDynReg(&DynRegs[decode.modrm.rm])->index).Emit16(host_op);
+			break;
+		case 0xc5:	/* PEXTRW r32, mm, imm8 */
+			dyn_get_modrm();
+			imm = decode_fetchb();
+			dst = &DynRegs[decode.modrm.reg];
+			opcode(FindDynReg(dst,true)->index).setimm(imm,1).setrm((int)decode.modrm.rm).Emit16(host_op);
+			dst->flags |= DYNFLG_CHANGED;
+			break;
+		case 0xd7:	/* PMOVMSKB r32, mm */
+			dyn_get_modrm();
+			dst = &DynRegs[decode.modrm.reg];
+			opcode(FindDynReg(dst,true)->index).setrm((int)decode.modrm.rm).Emit16(host_op);
+			dst->flags |= DYNFLG_CHANGED;
+			break;
+		case 0xe7:	/* MOVNTQ m64, mm: as MOVQ */
+			dyn_mmx_movq_qqpq();
+			break;
+		default:
+			dyn_mmx_op(op);
+			break;
+	}
+}
+#endif

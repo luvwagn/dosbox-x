@@ -195,18 +195,18 @@
 			}
 		}
 		break;
-	CASE_D(0x63)												/* ARPL Ed,Rd */
+	CASE_D(0x63)												/* ARPL Ew,Rw (always 16-bit) */
 		{
 			if (((cpu.pmode) && (reg_flags & FLAG_VM)) || (!cpu.pmode)) goto illegal_opcode;
 			GetRMrw;
 			if (rm >= 0xc0 ) {
-				GetEArd;Bitu new_sel=(uint16_t)*eard;
+				GetEArw;Bitu new_sel=*earw;
 				CPU_ARPL(new_sel,*rmrw);
-				*eard=(uint32_t)new_sel;
+				*earw=(uint16_t)new_sel;
 			} else {
 				GetEAa;Bitu new_sel=LoadMw(eaa);
 				CPU_ARPL(new_sel,*rmrw);
-				SaveMd(eaa,(uint32_t)new_sel);
+				if (GETFLAG(ZF)) SaveMw(eaa,(uint16_t)new_sel);	/* no write if it does not change */
 			}
 		}
 		break;
@@ -697,7 +697,6 @@
 				}
 			case 0x03:											/* NEG Ed */
 				{
-					lflags.type=t_NEGd;
 					if (rm >= 0xc0 ) {
 							GetEArd;lf_var1d=*eard;lf_resd=0-lf_var1d;
 						*eard=lf_resd;
@@ -705,6 +704,7 @@
 						GetEAa;lf_var1d=LoadMd(eaa);lf_resd=0-lf_var1d;
 							SaveMd(eaa,lf_resd);
 					}
+					lflags.type=t_NEGd;	/* after the operand access: a fault leaves the flags as they were */
 					break;
 				}
 			case 0x04:											/* MUL EAX,Ed */

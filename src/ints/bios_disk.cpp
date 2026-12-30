@@ -16,11 +16,14 @@
  *  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.
  */
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1085,6 +1088,8 @@ bool saveDiskImage(imageDisk *image, const char *name) {
     return image && image->ffdd && image->ffdd->SaveImage(name);
 }
 
+/* type: that of the drive (INT 13h AH=08h, CMOS). All 3.5" drives are 1.44 MB drives (4), also with a 640 or 720 KB disk
+ * in it: Windows takes the type when it starts, and Windows XP cannot read 720 KB disks in a drive of type 3. */
 diskGeo DiskGeometryList[] = {
     /* KB   S  H  C type SS  root clus ID  fatsz */
     { 160,  8, 1, 40, 0, 512,  64, 1, 0xFE, 1},      // IBM PC double density 5.25" single-sided 160KB
@@ -1093,8 +1098,8 @@ diskGeo DiskGeometryList[] = {
     { 320,  8, 2, 40, 1, 512, 112, 2, 0xFF, 1},      // IBM PC double density 5.25" double-sided 320KB
     { 360,  9, 2, 40, 1, 512, 112, 2, 0xFD, 2},      // IBM PC double density 5.25" double-sided 360KB
     { 400, 10, 2, 40, 1, 512, 112, 2, 0xFD, 2},      // DEC Rainbow double density 5.25" double-sided 400KB (I think...)
-    { 640,  8, 2, 80, 3, 512, 112, 2, 0xFB, 2},      // IBM PC double density 3.5" double-sided 640KB
-    { 720,  9, 2, 80, 3, 512, 112, 2, 0xF9, 3},      // IBM PC double density 3.5" double-sided 720KB
+    { 640,  8, 2, 80, 4, 512, 112, 2, 0xFB, 2},      // IBM PC double density 3.5" double-sided 640KB
+    { 720,  9, 2, 80, 4, 512, 112, 2, 0xF9, 3},      // IBM PC double density 3.5" double-sided 720KB
     {1200, 15, 2, 80, 2, 512, 224, 1, 0xF9, 7},      // IBM PC double density 5.25" double-sided 1.2MB
     {1440, 18, 2, 80, 4, 512, 224, 1, 0xF0, 9},      // IBM PC high density 3.5" double-sided 1.44MB
     {1680, 21, 2, 80, 4, 512,  16, 4, 0xF0, 3},      // IBM PC high density 3.5" double-sided 1.68MB (DMF)
@@ -1115,6 +1120,7 @@ DOS_DTA *imgDTA;
 static bool swapping_requested;
 
 void CMOS_SetRegister(Bitu regNr, uint8_t val); //For setting equipment word
+bool IDE_GetPhysGeometry(unsigned char disk,uint32_t &heads,uint32_t &cyl,uint32_t &sect,uint32_t &size, uint64_t &LBA);
 
 /* 2 floppies and 2 harddrives, max */
 bool imageDiskChange[MAX_DISK_IMAGES]={false};
@@ -1161,7 +1167,10 @@ void FreeBIOSDiskList() {
  * DOS shell keeps the old value of 2 in case DOS programs look at it, while a guest OS that is
  * booted gets the exact count, which can be zero. */
 void BIOS_UpdateHardDiskCount(bool exact) {
+    bool SaveState_IsLoading(void);
+
     if (IS_PC98_ARCH) return;
+    if (SaveState_IsLoading()) return; /* a disk image mounted again by the load: the count is in the saved memory */
 
     unsigned int count = 0;
     for (unsigned int i = 2; i < MAX_DISK_IMAGES; i++) {
@@ -1172,25 +1181,40 @@ void BIOS_UpdateHardDiskCount(bool exact) {
     mem_writeb(BIOS_HARDDISK_COUNT,(uint8_t)count);
 }
 
+/* Fixed disk parameter tables of the first two hard disks (INT 41h, INT 46h). A disk with more than 16 heads in the BIOS
+ * geometry has another geometry on the IDE bus. Then this is the "translated" table of the Enhanced Disk Drive
+ * specification: signature A0h, the BIOS geometry in the usual fields, and the one of IDENTIFY DEVICE. Windows NT 3.1's
+ * ATDISK.SYS programs the drive with it. */
 void updateDPT(void) {
-    uint32_t tmpheads, tmpcyl, tmpsect, tmpsize;
     PhysPt dpphysaddr[2] = { CALLBACK_PhysPointer(diskparm0), CALLBACK_PhysPointer(diskparm1) };
     for (int i = 0; i < 2; i++) {
-        tmpheads = 0; tmpcyl = 0; tmpsect = 0; tmpsize = 0;
+        uint32_t tmpheads = 0, tmpcyl = 0, tmpsect = 0, tmpsize = 0;
+        uint32_t ideheads = 0, idecyl = 0, idesect = 0, idesize = 0;
+        uint64_t idelba = 0;
+        bool translated = false;
         if (imageDiskList[i + 2] != NULL) {
             imageDiskList[i + 2]->Get_Geometry(&tmpheads, &tmpcyl, &tmpsect, &tmpsize);
+            translated = tmpheads > 16 && IDE_GetPhysGeometry((unsigned char)(i + 2), ideheads, idecyl, idesect, idesize, idelba);
         }
-        phys_writew(dpphysaddr[i], (uint16_t)tmpcyl);
-        phys_writeb(dpphysaddr[i] + 0x2, (uint8_t)tmpheads);
-        phys_writew(dpphysaddr[i] + 0x3, 0);
-        phys_writew(dpphysaddr[i] + 0x5, tmpcyl == 0 ? 0 : (uint16_t)-1);
-        phys_writeb(dpphysaddr[i] + 0x7, 0);
-        phys_writeb(dpphysaddr[i] + 0x8, tmpcyl == 0 ? 0 : (0xc0 | ((tmpheads > 8) << 3)));
-        phys_writeb(dpphysaddr[i] + 0x9, 0);
-        phys_writeb(dpphysaddr[i] + 0xa, 0);
-        phys_writeb(dpphysaddr[i] + 0xb, 0);
-        phys_writew(dpphysaddr[i] + 0xc, (uint16_t)tmpcyl);
-        phys_writeb(dpphysaddr[i] + 0xe, (uint8_t)tmpsect);
+
+        uint8_t dpt[16] = {};
+        const uint32_t cyl = translated ? std::min(tmpcyl, (uint32_t)1024) : tmpcyl;
+        host_writew(dpt + 0x0, (uint16_t)cyl);
+        dpt[0x2] = (uint8_t)tmpheads;
+        host_writew(dpt + 0x5, tmpcyl == 0 ? 0 : (uint16_t)-1);
+        dpt[0x8] = tmpcyl == 0 ? 0 : (0xc0 | ((tmpheads > 8) << 3));
+        host_writew(dpt + 0xc, (uint16_t)cyl);
+        dpt[0xe] = (uint8_t)tmpsect;
+        if (translated) {
+            dpt[0x3] = 0xa0;
+            dpt[0x4] = (uint8_t)idesect;
+            host_writew(dpt + 0x9, (uint16_t)std::min(idecyl, (uint32_t)16383)); /* as in IDENTIFY DEVICE */
+            dpt[0xb] = (uint8_t)ideheads;
+            uint8_t sum = 0;
+            for (unsigned int j = 0; j < 15; j++) sum = (uint8_t)(sum + dpt[j]);
+            dpt[0xf] = (uint8_t)(0x100u - sum); /* all 16 bytes add up to 0 */
+        }
+        for (unsigned int j = 0; j < 16; j++) phys_writeb(dpphysaddr[i] + j, dpt[j]);
     }
 
     BIOS_UpdateHardDiskCount(false);
@@ -1206,6 +1230,10 @@ void updateFloppyDPT(void) {
             if (imageDiskList[fi]) {
                 uint32_t tmpheads, tmpcyl, tmpsect, tmpsize;
                 imageDiskList[fi]->Get_Geometry(&tmpheads, &tmpcyl, &tmpsect, &tmpsize);
+
+                /* The table describes the drive, not the disk in it. Windows 2000/XP takes the sectors per track
+                 * of a 1.44 MB disk from here (INT 13h AH=08h) when it starts, also with a 720 KB disk in the drive. */
+                if (imageDiskList[fi]->GetBiosType() == 4 && tmpsize == 512 && tmpsect < 18) tmpsect = 18;
 
                 /* taken from a QEMU VM */
                 phys_writeb(tp+0,0xAF);
@@ -1550,7 +1578,17 @@ Int13Status imageDisk::Write_Sector(uint32_t head,uint32_t cylinder,uint32_t sec
 }
 
 
+uint64_t imageDisk::NewInstance(void) {
+	static uint64_t next = 0;
+	if (next == 0) {
+		std::random_device rd;
+		next = (((uint64_t)rd() << 32u) ^ rd() ^ ((uint64_t)time(NULL) << 20u)) | 1u;
+	}
+	return next++;
+}
+
 Int13Status imageDisk::Write_AbsoluteSector(uint32_t sectnum, const void *data) {
+	write_count++;
 	if (ffdd) return ffdd->WriteSector(sectnum, data);
 
     uint64_t bytenum;

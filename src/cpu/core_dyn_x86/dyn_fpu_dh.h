@@ -53,8 +53,11 @@ static void FPU_FNSTCW_DH(PhysPt addr){
 	mem_writew(addr,(uint16_t)(dyn_dh_fpu.cw&0xffff));
 }
 
+/* The pointers to the last instruction and operand (FIP, FCS, FDP, FDS, FOP) are the ones of the
+ * common FPU state here too: those of the host FPU are addresses of the translated code. */
 static void FPU_FNINIT_DH(void){
 	dyn_dh_fpu.cw = 0x37f;
+	FPU_ClearPointers();
 }
 
 static void FPU_FSTENV_DH(PhysPt addr, bool op16){
@@ -68,6 +71,7 @@ static void FPU_FSTENV_DH(PhysPt addr, bool op16){
 		mem_writed(addr+4,dyn_dh_fpu.temp.m2);
 		mem_writed(addr+8,dyn_dh_fpu.temp.m3);
 	}
+	FPU_StorePointers(addr,op16);
 }
 
 static void FPU_FLDENV_DH(PhysPt addr, bool op16){
@@ -83,9 +87,11 @@ static void FPU_FLDENV_DH(PhysPt addr, bool op16){
 		dyn_dh_fpu.temp.m3 = mem_readw(addr+8);
 		dyn_dh_fpu.temp.d1 = mem_readw(addr+10);
 	}
+	FPU_LoadPointers(addr,op16);
 }
 
 static void FPU_FSAVE_DH(PhysPt addr, bool op16){
+	FPU_StorePointers(addr,op16);
 	if (op16) {
 		mem_writew(addr,(uint16_t)dyn_dh_fpu.cw);
 		addr+=2;
@@ -93,23 +99,19 @@ static void FPU_FSAVE_DH(PhysPt addr, bool op16){
 		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x05]);
 		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x08]);
 		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x09]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x0c]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x0d]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x10]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x11]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x14]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x15]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x18]);
-		mem_writeb(addr++,dyn_dh_fpu.temp_state[0x19]);
+		addr+=8; // pointers
 		for(Bitu i=28;i<108;i++) mem_writeb(addr++,dyn_dh_fpu.temp_state[i]);
 	} else {
 		mem_writew(addr,(uint16_t)dyn_dh_fpu.cw);
 		addr+=2;
-		for(Bitu i=2;i<108;i++) mem_writeb(addr++,dyn_dh_fpu.temp_state[i]);
+		for(Bitu i=2;i<12;i++) mem_writeb(addr++,dyn_dh_fpu.temp_state[i]);
+		addr+=16; // pointers
+		for(Bitu i=28;i<108;i++) mem_writeb(addr++,dyn_dh_fpu.temp_state[i]);
 	}
 }
 
 static void FPU_FRSTOR_DH(PhysPt addr, bool op16){
+	const PhysPt env = addr;
 	if (op16) {
 		dyn_dh_fpu.cw = (uint32_t)mem_readw(addr);
 		dyn_dh_fpu.temp_state[0x00] = mem_readb(addr++)|0x3f;
@@ -118,20 +120,14 @@ static void FPU_FRSTOR_DH(PhysPt addr, bool op16){
 		dyn_dh_fpu.temp_state[0x05] = mem_readb(addr++);
 		dyn_dh_fpu.temp_state[0x08] = mem_readb(addr++);
 		dyn_dh_fpu.temp_state[0x09] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x0c] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x0d] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x10] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x11] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x14] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x15] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x18] = mem_readb(addr++);
-		dyn_dh_fpu.temp_state[0x19] = mem_readb(addr++);
+		addr+=8; // pointers
 		for(Bitu i=28;i<108;i++) dyn_dh_fpu.temp_state[i] = mem_readb(addr++);
 	} else {
 		dyn_dh_fpu.cw = (uint32_t)mem_readw(addr);
 		for(Bitu i=0;i<108;i++) dyn_dh_fpu.temp_state[i] = mem_readb(addr++);
 		dyn_dh_fpu.temp_state[0]|=0x3f;
 	}
+	FPU_LoadPointers(env,op16);
 }
 
 /* 16 and 32-bit memory operands: the memory access of the translated code (dyn_read_word and
@@ -209,7 +205,7 @@ static void dh_fpu_mem_revert(uint8_t inst, uint8_t group) {
 }
 
 static void dh_fpu_esc0(){
-	dyn_get_modrm(); 
+	dyn_fpu_get_modrm(0);
 	if (decode.modrm.val >= 0xc0) {
 		cache_addb(0xd8);
 		cache_addb((uint8_t)decode.modrm.val);
@@ -222,7 +218,7 @@ static void dh_fpu_esc0(){
 }
 
 static void dh_fpu_esc1(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(1);
 	if (decode.modrm.val >= 0xc0) {
 		cache_addb(0xd9);
 		cache_addb((uint8_t)decode.modrm.val);
@@ -273,7 +269,7 @@ static void dh_fpu_esc1(){
 }
 
 static void dh_fpu_esc2(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(2);
 	if (decode.modrm.val >= 0xc0) { 
 		const Bitu group = (decode.modrm.val >> 3) & 7;
 		if (group <= 3) gen_needflags(); /* FCMOVcc reads EFLAGS */
@@ -288,7 +284,7 @@ static void dh_fpu_esc2(){
 }
 
 static void dh_fpu_esc3(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(3);
 	if (decode.modrm.val >= 0xc0) { 
 		Bitu group=(decode.modrm.val >> 3) & 7;
 		Bitu sub=(decode.modrm.val & 7);
@@ -345,7 +341,10 @@ static void dh_fpu_esc3(){
 			dh_fpu_mem(0xdb);
 			break;
 		case 0x01:	/* FISTTP */
-			FPU_LOG_WARN(3,true,1,sub);
+			if (!CPU_HasFISTTP()) { FPU_LOG_WARN(3,true,1,sub); break; }
+			dh_fpu_save_mem_revert(0xdb, 0x00);
+			dh_fpu_mem(0xdb);
+			dh_fpu_write_temp(4);
 			break;
 		case 0x02:	/* FIST */
 			dh_fpu_mem(0xdb);
@@ -373,7 +372,7 @@ static void dh_fpu_esc3(){
 }
 
 static void dh_fpu_esc4(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(4);
 	if (decode.modrm.val >= 0xc0) { 
 		cache_addb(0xdc);
 		cache_addb((uint8_t)decode.modrm.val);
@@ -386,7 +385,7 @@ static void dh_fpu_esc4(){
 }
 
 static void dh_fpu_esc5(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(5);
 	if (decode.modrm.val >= 0xc0) { 
 		cache_addb(0xdd);
 		cache_addb((uint8_t)decode.modrm.val);
@@ -401,7 +400,10 @@ static void dh_fpu_esc5(){
 			dh_fpu_mem(0xdd);
 			break;
 		case 0x01:  /* FISTTP longint*/
-			FPU_LOG_WARN(5,true,1,sub);
+			if (!CPU_HasFISTTP()) { FPU_LOG_WARN(5,true,1,sub); break; }
+			dh_fpu_save_mem_revert(0xdf, 0x05);
+			dh_fpu_mem(0xdd);
+			dh_fpu_write_temp64();
 			break;
 		case 0x02:   /* FST double real*/
 			dh_fpu_mem(0xdd);
@@ -436,7 +438,7 @@ static void dh_fpu_esc5(){
 }
 
 static void dh_fpu_esc6(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(6);
 	if (decode.modrm.val >= 0xc0) { 
 		cache_addb(0xde);
 		cache_addb((uint8_t)decode.modrm.val);
@@ -449,7 +451,7 @@ static void dh_fpu_esc6(){
 }
 
 static void dh_fpu_esc7(){
-	dyn_get_modrm();  
+	dyn_fpu_get_modrm(7);
 	Bitu group=(decode.modrm.val >> 3) & 7;
 	Bitu sub=(decode.modrm.val & 7);
 	if (decode.modrm.val >= 0xc0) { 
@@ -499,7 +501,11 @@ static void dh_fpu_esc7(){
 			dh_fpu_mem(0xdf);
 			break;
 		case 0x01:
-			FPU_LOG_WARN(7,true,1,sub);
+			/* FISTTP */
+			if (!CPU_HasFISTTP()) { FPU_LOG_WARN(7,true,1,sub); break; }
+			dh_fpu_save_mem_revert(0xdf, 0x00);
+			dh_fpu_mem(0xdf);
+			dh_fpu_write_temp(2);
 			break;
 		case 0x02:   /* FIST int16_t */
 			dh_fpu_mem(0xdf);

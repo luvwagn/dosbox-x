@@ -40,6 +40,7 @@
  * instructions that could change it are followed by a test that leaves the block. */
 
 #include "fpu/fpu_float80.h"
+#include "fpu/fpu_helpers.h"
 
 enum DynVfpTag : uint8_t { VFP_UNKNOWN=0, VFP_EMPTY, VFP_DOUBLE };
 
@@ -81,6 +82,7 @@ struct DynVfpStub {
 	bool big_op;
 	PhysPt op_start,code;
 	Bitu cycles;
+	uint32_t fpu_last_insn;			// decode.fpu_last.insn at this instruction
 };
 
 #define DYN_VFP_STUBS 64u
@@ -92,7 +94,7 @@ static Bitu vfp_marked=0;				// entries of it that are set
 static Bitu vfp_flush_bytes=0;			// code size of those
 static bool vfp_last=false;				// the last instruction was an x87 one done here
 static struct { DynVfpState state; unsigned int stubs; Bitu flush_bytes; } vfp_insn;
-static Bitu vfp_stub_bytes_max=320;
+static Bitu vfp_stub_bytes_max=344;
 #define VFP_COUNTS 1024u
 static uint8_t vfp_respec[VFP_COUNTS];	// how often a block was translated again, by the address of its first x87 instruction
 static uint16_t vfp_left[VFP_COUNTS];	// how often a block was left by dyn_vfp_slow_done, by its address
@@ -291,6 +293,7 @@ static uint8_t& vfp_respec_count(uint32_t lin) {
 
 static bool vfp_is_ordinary(unsigned int p) {
 	if (!fpu.regvalid[p]) return false;
+	if (fpu.use80[p]) fpu.regs[p].v=float80::convertToDouble(fpu.regs_80[p]);	// regs[p] is not kept up to date then
 	const uint32_t exponent=(uint32_t)(fpu.regs[p].raw >> 52) & 0x7ffu;
 	if (exponent==0x7ffu || (exponent==0 && (fpu.regs[p].raw << 1)!=0)) return false;
 	if (fpu.use80[p]) {
@@ -303,22 +306,23 @@ static bool vfp_is_ordinary(unsigned int p) {
 	return true;
 }
 
-/* After an instruction that ran in the common FPU code, what dyn_fpu_post_instruction does:
- * 0 to go on in the block, or 1 + the return code to leave it with. offsets: of the instruction
- * and the next one from the block's start; info: the opcode and the cycles so far; want: the
+/* After an instruction that ran in the common FPU code: 0 to go on in the block, or 1 + the return
+ * code to leave it with, also when an exception is pending now (it comes at the next instruction that
+ * waits, which is not in a block with tracking) or a store changed translated code. next_offset: of the
+ * next instruction from the block's start; cycles: those of the block so far; want: the
  * registers that have to hold ordinary doubles, and TOP. A block that is left often because of
  * those (it works on 80-bit values) is translated again without tracking. */
-static uint32_t dyn_vfp_slow_done(uint32_t offsets,uint32_t info,uint32_t want,CacheBlockDynRec* block) {
-	if (GCC_UNLIKELY(FPU_NumericExceptionWithContext(offsets & 0xffffu,(uint16_t)info)))
-		return 1u+(uint32_t)DynRunException(offsets & 0xffffu,info >> 16,0);
+static uint32_t dyn_vfp_slow_done(uint32_t next_offset,uint32_t cycles,uint32_t want,CacheBlockDynRec* block) {
 	bool stay=!PIC_IRQCheck && !((fpu.sw.reg & ~fpu.cw.reg) & FPUStatusWord::exceptionMask) && (uint32_t)TOP==((want >> 8) & 7u);
 	// the block goes on with C1 clear (its write is still owed)
 	if ((want & 0x10000u) && fpu.sw.C1) stay=false;
 	for (unsigned int p=0;stay && p<8;p++) {
 		if ((want >> p) & 1u) stay=vfp_is_ordinary(p);
 	}
-	if (stay) return 0;
-	if (!PIC_IRQCheck) {
+	if (stay && GCC_LIKELY(!cache_cleared)) return 0;
+	if (GCC_UNLIKELY(cache_cleared)) {
+		// the block may be gone
+	} else if (!PIC_IRQCheck) {
 		const uint32_t lin=(uint32_t)SegPhys(cs)+reg_eip;
 		if (++vfp_left[(lin ^ (lin >> 10)) & (VFP_COUNTS-1)]>=1000) {
 			vfp_left[(lin ^ (lin >> 10)) & (VFP_COUNTS-1)]=0;
@@ -326,9 +330,9 @@ static uint32_t dyn_vfp_slow_done(uint32_t offsets,uint32_t info,uint32_t want,C
 			vfp_clear_block=block;
 		}
 	}
-	if (cpu.code.big) reg_eip+=offsets >> 16;
-	else reg_ip=(uint16_t)(reg_ip+(offsets >> 16));
-	CPU_Cycles-=info >> 16;
+	if (cpu.code.big) reg_eip+=next_offset;
+	else reg_ip=(uint16_t)(reg_ip+next_offset);
+	CPU_Cycles-=cycles;
 	return 1u+(uint32_t)(PIC_IRQCheck ? BR_Cycles : BR_Normal);
 }
 
@@ -370,6 +374,7 @@ static void vfp_open(unsigned int esc) {
 	vfp_cur->big_op=decode.big_op;
 	vfp_cur->op_start=decode.op_start;
 	vfp_cur->cycles=decode.cycles;
+	vfp_cur->fpu_last_insn=decode.fpu_last.insn;
 	vfp.a4sw=false;
 }
 
@@ -482,8 +487,15 @@ static unsigned int vfp_st(unsigned int i) { return (vfp.top+i) & 7u; }
 
 /* dst = op(a, b) as fpu_detail's FPU_HOST_OP: with PE set only the result's exponent has to be
  * looked at; without it the host's inexact flag decides (VFP_EXACT). A zero result is as exact
- * as zero_kind says of zero_a (-1: the result) and zero_b. */
+ * as zero_kind says of zero_a (-1: the result) and zero_b. Only rounding to nearest is done here
+ * (vfp_can_calculate), the common code has the other directions. */
 static void vfp_arith(unsigned int dst,uint32_t ins,DynVfpAsideKind zero_kind,int zero_a,int zero_b=0) {
+	if (vfp.rc==0xff) {
+		vfp_base();
+		vfp_ld_h(HOST_a4,VFP_BASE,&fpu.cw.reg);
+		cache_addd( TST_IMM(HOST_a4,0x0c,ROTATE_SCALE(8)) );				// tst a4, #0xc00
+		vfp_slow_if(DRC_CC_NE);
+	}
 	const unsigned int r=vfp_alloc();
 	ins+=(uint32_t)r << 12;
 	if (!vfp.pe) {
@@ -767,14 +779,14 @@ static void vfp_call(unsigned int esc,uint8_t kind) {
 		dyn_vfp_mark();
 		vfp=DynVfpState();
 		vfp.off=true;
-		dyn_fpu_post_instruction((uint16_t)((esc << 8) | (decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm));
+		dyn_fpu_check_code_changed(esc);
+		dyn_fpu_post_instruction();
 		return;
 	}
-	// as dyn_fpu_post_instruction, and the block ends when an unmasked exception stays pending
+	dyn_fpu_check_code_changed(esc);
+	// as dyn_fpu_post_instruction, and the block ends when an exception that is not masked is pending
+	// now: the instructions after this one do not look for it
 	uint8_t* const none=gen_fpu_no_unmasked_exception();
-	gen_call_function_II(FPU_NumericExceptionWithContext,decode.op_start-decode.code_start,
-	                     (esc << 8) | (decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm);
-	dyn_check_exception(FC_RETOP);
 	gen_mov_dword_to_reg_imm(FC_RETOP,1);
 	dyn_fpu_exit_after(gen_create_branch_long_nonzero(FC_RETOP,true));
 	gen_im_fill(none);
@@ -810,6 +822,7 @@ static void vfp_call(unsigned int esc,uint8_t kind) {
 // the test before a block's first x87 instruction, for the state the guest is in now
 static bool vfp_start(void) {
 	if (vfp_respec_count((uint32_t)decode.op_start)>=4) return false;
+	if (fpu_detail::extended_precision) return false;		// "fpu precision=extended"
 	if ((fpu.sw.reg & ~fpu.cw.reg) & FPUStatusWord::exceptionMask) return false;
 	vfp_open(0);
 	decode.block->vfp_first=(uint16_t)(decode.op_start-decode.code_start);
@@ -846,6 +859,11 @@ static void vfp_open_mem(unsigned int esc) {
 	vfp_open(esc);
 }
 
+// add, subtract, multiply, divide and square root: with rounding to nearest (or not known: tested)
+static bool vfp_can_calculate(void) {
+	return vfp.rc==0xff || vfp.rc==FPUControlWord::Nearest;
+}
+
 // the instruction in VFP registers; false when it is not one of those (nothing emitted then)
 static bool vfp_inline(unsigned int esc) {
 	const unsigned int reg=(unsigned int)decode.modrm.reg,rm=decode.modrm.rm;
@@ -857,7 +875,7 @@ static bool vfp_inline(unsigned int esc) {
 	if (decode.modrm.mod!=3) {
 		if (!(esc & 1)) {
 			// ST(0) and a memory operand
-			if (!have0) return false;
+			if (!have0 || ((reg&6)!=2 && !vfp_can_calculate())) return false;
 			vfp_open_mem(esc);
 			vfp_need(st0);
 			vfp_operand((DynVfpOperand)(esc >> 1),1);
@@ -897,7 +915,7 @@ static bool vfp_inline(unsigned int esc) {
 	switch (esc) {
 	case 0:
 		if (reg==2 || reg==3) { compare=true; pops=reg-2; break; }
-		if (!have0 || !havei) return false;
+		if (!have0 || !havei || !vfp_can_calculate()) return false;
 		vfp_open(esc);
 		vfp_need(st0);
 		vfp_arith_op(reg,st0,vfp_need(sti));
@@ -911,7 +929,7 @@ static bool vfp_inline(unsigned int esc) {
 			if (rm!=1) return false;
 			compare=true; pops=2; break;
 		}
-		if (!have0 || !havei) return false;
+		if (!have0 || !havei || !vfp_can_calculate()) return false;
 		vfp_open(esc);
 		vfp_need(sti);
 		// 4 to 7 are the reversed operation first here
@@ -961,7 +979,7 @@ static bool vfp_inline(unsigned int esc) {
 			vfp_close();
 			return true;
 		case 7:
-			if (rm!=2 || !have0) return false;				// FSQRT
+			if (rm!=2 || !have0 || !vfp_can_calculate()) return false;	// FSQRT
 			vfp_open(esc);
 			vfp_need(st0);
 			cache_addd( VFP_R_FROM_S(HOST_a4,2*vfp.dreg[st0]+1) );
@@ -1061,12 +1079,17 @@ static bool dyn_vfp_instruction(unsigned int esc) {
 		dyn_vfp_mark();
 		if (!vfp_start()) {
 			vfp.off=true;
+			if (FPU_Waits(esc,(Bitu)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm))) dyn_fpu_wait();
+			if (decode.modrm.mod==3) dyn_fpu_last_instruction(esc);
 			dyn_vfp_common_esc(esc);
-			dyn_fpu_post_instruction((uint16_t)((esc << 8) | (decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm));
+			dyn_fpu_check_code_changed(esc);
+			dyn_fpu_post_instruction();
 			dyn_fpu_decoded=0;
 			return true;
 		}
 	}
+	// no exception is pending in a block with tracking, so nothing waits for one here
+	if (decode.modrm.mod==3) dyn_fpu_last_instruction(esc);
 	if (!vfp_inline(esc)) {
 		uint8_t kind=vfp_call_kind(esc);
 		// a stack fault that is certain already: not worth following
@@ -1157,7 +1180,10 @@ static void vfp_fill_stub(DynVfpStub& s) {
 	decode.pf_restore=0;
 	decode.pf_eip_set=false;
 	dyn_fpu_decoded=2;
+	decode.fpu_last.insn=s.fpu_last_insn;
 	dyn_vfp_common_esc(s.esc);
+	dyn_fpu_last_flush();						// dyn_vfp_slow_done may leave the block
+	decode.fpu_last.insn=0;
 	dyn_fpu_decoded=0;
 
 	const DynVfpState& a=s.after;
@@ -1178,8 +1204,8 @@ static void vfp_fill_stub(DynVfpStub& s) {
 		if (changed || s.before.dreg[p]!=a.dreg[p]) reload|=(uint8_t)(1u << p);
 	}
 	const uint32_t next=(uint32_t)(s.code-decode.code_start) & 0xffffu;
-	gen_mov_dword_to_reg_imm(HOST_a1,op_offset | (next << 16));
-	gen_mov_dword_to_reg_imm(HOST_a2,(uint32_t)((s.esc << 8) | (s.mod << 6) | (s.reg << 3) | s.rm) | ((uint32_t)s.cycles << 16));
+	gen_mov_dword_to_reg_imm(HOST_a1,next);
+	gen_mov_dword_to_reg_imm(HOST_a2,(uint32_t)s.cycles);
 	gen_mov_dword_to_reg_imm(HOST_a3,want);
 	gen_mov_dword_to_reg_imm(HOST_a4,(uint32_t)(uintptr_t)decode.block);
 	gen_call_function_raw(dyn_vfp_slow_done);

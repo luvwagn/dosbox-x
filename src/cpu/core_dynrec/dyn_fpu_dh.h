@@ -124,6 +124,9 @@ static bool dh_fpu_wanted(void) {
 	       (fpu.cw.reg & FPUStatusWord::exceptionMask) == FPUStatusWord::exceptionMask;
 }
 
+// blocks are translated for the host FPU now
+static bool dh_fpu_block(void) { return drc_dh.active; }
+
 /* called with the state in the common FPU code: translate for the mode the control word
  * asks for */
 static void dh_fpu_mode_check(void) {
@@ -141,6 +144,7 @@ static void dh_fpu_fldcw_unmasked(void) {
 	uint16_t cw;
 	memcpy(&cw,drc_dh.temp,2);
 	fpu.cw = cw;
+	fpu_detail::UpdateSummary();
 }
 
 /* load the guest state into the host FPU unless it is there */
@@ -380,9 +384,7 @@ static unsigned int dh_fpu_store_pop_size(unsigned int esc,uint8_t modrm) {
 }
 
 static void dh_fpu_store_pop(unsigned int esc,unsigned int bytes) {
-	dyn_get_modrm();
-	const uint16_t opcode=(uint16_t)((esc << 8) | (decode.modrm.mod << 6) |
-	                                 (decode.modrm.reg << 3) | decode.modrm.rm);
+	dyn_fpu_get_modrm(esc);
 	dyn_fill_ea(FC_ADDR);
 	dyn_fpu_ea_limit_check(esc);
 	dh_emit_load();
@@ -402,7 +404,8 @@ static void dh_fpu_store_pop(unsigned int esc,unsigned int bytes) {
 	else gen_call_function_R(dyn_pf(FPU_FST_I64),FC_ADDR);
 	dyn_check_pagefault();
 	gen_call_function_raw(FPU_FPOP);
-	dyn_fpu_post_instruction(opcode,true);
+	dyn_fpu_check_code_changed(esc);
+	dyn_fpu_post_instruction(true);
 	gen_im_fill32(done);
 }
 
@@ -422,14 +425,14 @@ static void dh_fpu_instruction(unsigned int esc,void (*c_esc)(void)) {
 	if (!native) {
 		dh_emit_flush();
 		c_esc();
-		dyn_fpu_post_instruction((uint16_t)((esc << 8) | (decode.modrm.mod << 6) |
-		                         (decode.modrm.reg << 3) | decode.modrm.rm),true);
+		dyn_fpu_check_code_changed(esc);
+		dyn_fpu_post_instruction(true);
 		return;
 	}
-	dyn_get_modrm();
+	dyn_fpu_get_modrm(esc);
 	dh_fpu_emit_native(esc,modrm);
 	if (esc==1 && modrm<0xc0 && decode.modrm.reg==5)	// FLDCW
-		dyn_fpu_post_instruction((uint16_t)((esc << 8) | modrm),true);
+		dyn_fpu_post_instruction(true);
 	else
 		dyn_fpu_check_irqrequest();
 }

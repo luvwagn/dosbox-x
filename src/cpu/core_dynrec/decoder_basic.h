@@ -104,6 +104,11 @@ static struct DynDecodeDynRec {
 	bool seg_prefix_used;	// segment overridden
 	uint8_t seg_prefix;		// segment prefix (if seg_prefix_used==true)
 	uint8_t ea_seg;			// segment of the memory operand in FC_ADDR (DRC_EA_SEG_NONE: no limit check)
+	struct {
+		uint32_t insn;		// fpu_last.insn after the last x87 instruction, 0: none in this block
+		bool ip;			// this block has stored the CS:EIP of fpu_last
+		uint8_t seg;		// the segment in fpu_last.ds and ds_base (DRC_EA_SEG_NONE: not stored by this block)
+	} fpu_last,insn_fpu_last;	// now, and before the current instruction (see dyn_pf_drop_insn)
 
 	// block that contains the first instruction translated
 	CacheBlockDynRec * block;
@@ -134,12 +139,18 @@ static struct DynDecodeDynRec {
 	uint8_t * insn_cache_pos;	// where the code of the current instruction starts (see dyn_pf_drop_insn)
 	Bitu insn_save_info;		// and its first entry in save_info_dynrec
 	bool pf_abort;			// the instruction stream ran into a page that can't be used as code
+
+	uint8_t media_ready;		// MEDIA_READY_*: checks that an instruction before in this block has passed
 } decode;
+
+#define MEDIA_READY_SSE	1u	// SSE instructions can run: CR0.EM, CR0.TS, CR4.OSFXSR
+#define MEDIA_READY_MMX	2u	// the x87 registers are in MMX state, CR0.EM and CR0.TS are clear
 
 
 static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
 	uint8_t rdval;
 	//Ensure page contains memory:
+	if (GCC_UNLIKELY(PAGING_CheckFetch((LinearPt)lin_addr,true))) return true;
 	if (GCC_UNLIKELY(mem_readb_checked((PhysPt)lin_addr,&rdval))) return true;
 
 	PageHandler * handler=get_tlb_readhandler((PhysPt)lin_addr);
@@ -171,7 +182,7 @@ static bool MakeCodePage(Bitu lin_addr,CodePageHandlerDynRec * &cph) {
 		return false;
 	}
 	// find a free CodePage
-	if (!cache.free_pages && cache.pages_made<CACHE_PAGES) {
+	if (!cache.free_pages && cache.pages_made<CACHE_PAGES*cache_factor) {
 		cache.free_pages=new CodePageHandlerDynRec();
 		cache.free_pages->next=nullptr;
 		cache.pages_made++;
@@ -243,6 +254,7 @@ static void decode_advancepage(void) {
 	// trigger possible page fault here
 	decode.page.first++;
 	Bitu faddr=decode.page.first << 12;
+	PAGING_FetchNX((LinearPt)faddr,1);
 	mem_readb((PhysPt)faddr);
 	MakeCodePage(faddr,decode.page.code);
 	}
@@ -545,11 +557,17 @@ static Bitu dyn_vfp_exit(Bitu i);
 static void dyn_vfp_init(void);
 #endif
 
+// store fpu_last.insn (dyn_fpu_last_instruction), on every way out of the block
+static void dyn_fpu_last_flush(void) {
+	if (decode.fpu_last.insn) gen_mov_direct_dword(&fpu_last.insn,decode.fpu_last.insn);
+}
+
 // adjust CPU_Cycles value; every way out of a block goes through this
 static void dyn_reduce_cycles(void) {
 #ifdef DRC_VFP_FPU
 	dyn_vfp_finish();
 #endif
+	dyn_fpu_last_flush();
 	if (!decode.cycles) decode.cycles++;
 	gen_sub_direct_word(&CPU_Cycles,(uint32_t)decode.cycles,true);
 }
@@ -560,7 +578,7 @@ static void dyn_reduce_cycles(void) {
 static INLINE void dyn_set_eip_last_end(HostReg reg) {
 	gen_mov_word_to_reg(reg,&reg_eip,true);
 	gen_add_imm(reg,(uint32_t)(decode.code-decode.code_start));
-	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,decode.big_op);
+	gen_add_direct_word(&reg_eip,decode.op_start-decode.code_start,cpu.code.big);
 	decode.pf_eip_set=true;
 }
 
@@ -621,6 +639,13 @@ template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_IR(const T
     gen_load_param_reg(op2,1);
     gen_load_param_imm(op1,0);
     return gen_call_function_setup(func, 2);
+}
+
+template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_IRA(const T func,Bitu op1,Bitu op2,DRC_PTR_SIZE_IM op3) {
+    gen_load_param_addr(op3,2);
+    gen_load_param_reg(op2,1);
+    gen_load_param_imm(op1,0);
+    return gen_call_function_setup(func, 3);
 }
 
 template <typename T> static DRC_PTR_SIZE_IM INLINE gen_call_function_I(const T func,Bitu op) {
@@ -738,6 +763,38 @@ static BlockReturnDynRec DynRunException(uint32_t eip_add,uint32_t cycle_sub,uin
 }
 
 #ifdef DRC_PAGING_SAFE
+#ifdef DRC_PF_TYPED_CALL
+// call dynrec_pf.call_func, a helper of type FUNC, catching guest faults
+template <typename R, typename FUNC, typename... A> static INLINE R dyn_pf_catch(A... a) {
+	const bool saved_allow=dosbox_allow_nonrecursive_page_fault;
+	struct Restore {
+		const bool allow;
+		~Restore() { dosbox_allow_nonrecursive_page_fault=allow; }
+	} restore={saved_allow};
+	dosbox_allow_nonrecursive_page_fault=true;
+	try {
+		return ((FUNC)dynrec_pf.call_func)(a...);
+	} catch (const GuestPageFaultException &pf) {
+		dynrec_pf.faultcode=pf.faultcode;
+		dynrec_pf.pagefault=1;
+	} catch (const GuestGenFaultException &) {
+		dynrec_pf.pagefault=2;
+	}
+	return R();
+}
+
+// the wrappers have the type of the helper, which says where the parameters are and who removes them
+template <typename R, typename... A> static R dyn_pf_safe_call_std(A... a) {
+	return dyn_pf_catch<R,R (*)(A...),A...>(a...);
+}
+// a class, because GCC forgets the fastcall attribute of a function template
+template <typename R, typename... A> struct dyn_pf_safe_call_fc {
+	static R DRC_CALL_CONV call(A... a) DRC_FC;
+};
+template <typename R, typename... A> R DRC_CALL_CONV dyn_pf_safe_call_fc<R,A...>::call(A... a) {
+	return dyn_pf_catch<R,R (DRC_FC_PTR)(A...),A...>(a...);
+}
+#else
 // call dynrec_pf.call_func with up to four arguments, catching guest faults
 static Bitu DRC_CALL_CONV dyn_pf_safe_call(Bitu a1,Bitu a2,Bitu a3,Bitu a4) DRC_FC;
 static Bitu DRC_CALL_CONV dyn_pf_safe_call(Bitu a1,Bitu a2,Bitu a3,Bitu a4) {
@@ -757,6 +814,7 @@ static Bitu DRC_CALL_CONV dyn_pf_safe_call(Bitu a1,Bitu a2,Bitu a3,Bitu a4) {
 	}
 	return 0;
 }
+#endif
 
 // called from generated code when a helper called through dyn_pf_safe_call faulted
 static BlockReturnDynRec DynRunPageFault(uint32_t eip_add,uint32_t cycle_sub,uint32_t restore) {
@@ -787,6 +845,7 @@ static struct {
 	uint32_t eip_change;
 	Bitu cycles;
 	uint32_t restore;	// DRC_PFR_* state to restore (db_exception, page_fault)
+	uint32_t fpu_last_insn;			// decode.fpu_last.insn here
 } save_info_dynrec[512];
 
 Bitu used_save_info_dynrec=0;
@@ -816,6 +875,12 @@ static void dh_fpu_init_stubs(void);
 static void dyn_dispatch_init(void) {
 #ifdef DRC_VFP_FPU
 	dyn_vfp_init();
+#endif
+#ifdef DRC_PAGE_CHECK
+	cache.pos=&cache_code_link_blocks[256];
+	gen_link_check_init(0);
+	cache.pos=&cache_code_link_blocks[384];
+	gen_link_check_init(1);
 #endif
 #ifdef DRC_DISPATCH
 	cache.pos=&cache_code_link_blocks[512];
@@ -848,8 +913,54 @@ static void gen_link_patch(CacheBlockDynRec * from,Bitu index) {
 }
 #endif
 
-// jump to the block linked to exit ind of this block (link_blocks[ind] until linked)
-static void dyn_jmp_link(Bitu ind) {
+// Blocks are found by their physical page, but the guest can map another page behind the one a block
+// starts on, or none, and the same page can have different ones behind it elsewhere in the address
+// space. So a block that continues on the next page is entered through a check of that page, and an exit
+// to another page checks it before it follows a link. Backends with DRC_PAGE_CHECK do both inline, the
+// others that run paging guests use the dispatch stub and a helper. The rest use the normal core for them.
+#if !defined(DRC_PAGE_CHECK) && defined(DRC_PAGING_SAFE)
+#define DRC_PAGE_CHECK_CALL
+
+// the block about to start (cache.block.running) continues on the page it was translated from
+static uint32_t DRC_CALL_CONV dynrec_next_page_ok(void) DRC_FC;
+static uint32_t DRC_CALL_CONV dynrec_next_page_ok(void) {
+	const CacheBlockDynRec * next=cache.block.running->crossblock;
+	const PhysPt next_ip=(PhysPt)(((SegPhys(cs)+reg_eip)|0xfffu)+1u);
+	return (next && get_tlb_readhandler(next_ip)==(PageHandler*)next->page.handler) ? 1 : 0;
+}
+#endif
+
+static void dyn_check_crosspage(void) {
+#if defined(DRC_PAGE_CHECK) || defined(DRC_PAGE_CHECK_CALL)
+	if (decode.active_block==decode.block) return;
+	uint8_t * entry=(uint8_t*)cache_rwtox(cache.pos);
+#ifdef DRC_PAGE_CHECK
+	gen_jmp_next_page_is(decode.active_block->page.handler,decode.block->cache.xbody);
+	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+#else
+	gen_mov_direct_ptr(&cache.block.running,(DRC_PTR_SIZE_IM)decode.block);
+	gen_call_function_raw(dynrec_next_page_ok);
+	const DRC_PTR_SIZE_IM miss=gen_create_branch_on_zero(FC_RETOP,true);
+	gen_jmp_ptr(&cache.block.running,offsetof(CacheBlockDynRec,cache.xbody));
+	gen_fill_branch(miss);
+#endif
+	dyn_return(BR_CrossPage);
+	decode.block->cache.xstart=entry;
+#endif
+}
+
+// jump to the block linked to exit ind of this block (link_blocks[ind] until linked), target is
+// where the guest continues
+static void dyn_jmp_link(Bitu ind,PhysPt target) {
+	if ((target^decode.code_start)>>12) {
+#if defined(DRC_PAGE_CHECK)
+		gen_jmp_link_checked(&decode.block->link[ind].to,ind);
+		return;
+#elif defined(DRC_PAGE_CHECK_CALL)
+		dyn_return(BR_Normal);
+		return;
+#endif
+	}
 #ifdef DRC_LINK_PATCH
 	// a no-op until the exit is linked, then a direct branch to the block (gen_link_patch)
 	decode.block->link[ind].site=cache.pos;
@@ -883,6 +994,9 @@ static void dyn_fill_blocks(void) {
 #ifdef DRC_VFP_FPU
 		stub_start+=dyn_vfp_exit(sct);		// dyn_vfp_reserve counts these
 #endif
+		decode.fpu_last.insn=save_info_dynrec[sct].fpu_last_insn;
+		dyn_fpu_last_flush();
+		decode.fpu_last.insn=0;
 		switch (save_info_dynrec[sct].type) {
 			case db_exception:
 				// code for exception handling, load cycles and call DynRunException
@@ -905,20 +1019,20 @@ static void dyn_fill_blocks(void) {
 				break;
 			case string_break:
 				// interrupt looped string instruction, can be continued later
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
+				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,cpu.code.big);
 				dyn_return(BR_Cycles);
 				break;
 			case trap:
 				// trapflag is set, switch to trap-aware decoder
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
+				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,cpu.code.big);
 				dyn_return(BR_Trap);
 				break;
 			case normal:
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
+				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,cpu.code.big);
 				dyn_return(BR_Cycles);
 				break;
 			case string_normal_core:
@@ -926,7 +1040,7 @@ static void dyn_fill_blocks(void) {
 				// (dynrec_string_slow): the normal core runs it, as an untranslated opcode
 				decode.cycles=save_info_dynrec[sct].cycles;
 				dyn_reduce_cycles();
-				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,decode.big_op);
+				gen_add_direct_word(&reg_eip,save_info_dynrec[sct].eip_change,cpu.code.big);
 				dyn_return(BR_Opcode);
 				break;
 		}
@@ -950,6 +1064,7 @@ static void dyn_closeblock(void) {
 	}
 	//Shouldn't create empty block normally but let's do it like this
 	dyn_fill_blocks();
+	dyn_check_crosspage();
 	cache_block_before_close();
 	perf_jit_block_done("dynrec",cache_rwtox(decode.block->cache.start),decode.block->cache.start,cache.pos);
 	cache_closeblock();
@@ -967,7 +1082,7 @@ static void dyn_check_exception(HostReg reg) {
 	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
 	save_info_dynrec[used_save_info_dynrec].type=db_exception;
 	save_info_dynrec[used_save_info_dynrec].restore=(uint32_t)decode.pf_restore;
-	used_save_info_dynrec++;
+	save_info_dynrec[used_save_info_dynrec++].fpu_last_insn=decode.fpu_last.insn;
 }
 
 // Helpers that can raise a guest page fault are called as
@@ -975,6 +1090,18 @@ static void dyn_check_exception(HostReg reg) {
 // In paging-safe translations dyn_pf() stores the helper in dynrec_pf.call_func
 // and returns dyn_pf_safe_call to call instead. Must be used before the
 // parameters are loaded (it is an argument of the gen_call_function_ call).
+#ifdef DRC_PF_TYPED_CALL
+template <typename R, typename... A> static auto dyn_pf(R (*func)(A...)) -> R (*)(A...) {
+	if (!decode.pf_safe) return func;
+	gen_mov_direct_ptr_keep(&dynrec_pf.call_func,(DRC_PTR_SIZE_IM)func);
+	return &dyn_pf_safe_call_std<R,A...>;
+}
+template <typename R, typename... A> static auto dyn_pf(R (DRC_FC_PTR func)(A...)) -> R (DRC_FC_PTR)(A...) {
+	if (!decode.pf_safe) return func;
+	gen_mov_direct_ptr_keep(&dynrec_pf.call_func,(DRC_PTR_SIZE_IM)func);
+	return &dyn_pf_safe_call_fc<R,A...>::call;
+}
+#else
 template <typename T> static T dyn_pf(const T func) {
 #ifdef DRC_PAGING_SAFE
 	if (decode.pf_safe) {
@@ -985,6 +1112,7 @@ template <typename T> static T dyn_pf(const T func) {
 #endif
 	return func;
 }
+#endif
 
 // after a call through dyn_pf(): branch to the page fault handling if the
 // helper faulted. Keeps FC_RETOP.
@@ -999,7 +1127,7 @@ static void dyn_check_pagefault(void) {
 	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
 	save_info_dynrec[used_save_info_dynrec].type=page_fault;
 	save_info_dynrec[used_save_info_dynrec].restore=(uint32_t)decode.pf_restore;
-	used_save_info_dynrec++;
+	save_info_dynrec[used_save_info_dynrec++].fpu_last_insn=decode.fpu_last.insn;
 #endif
 }
 
@@ -1029,7 +1157,7 @@ static void dyn_check_trapflag(void) {
 	save_info_dynrec[used_save_info_dynrec].eip_change=decode.code-decode.code_start;
 	if (!cpu.code.big) save_info_dynrec[used_save_info_dynrec].eip_change&=0xffff;
 	save_info_dynrec[used_save_info_dynrec].type=trap;
-	used_save_info_dynrec++;
+	save_info_dynrec[used_save_info_dynrec++].fpu_last_insn=decode.fpu_last.insn;
 }
 
 
@@ -1225,10 +1353,66 @@ bool DRC_CALL_CONV mem_check_seg_drc(PhysPt address) {
  * the FPU operation, so a fault leaves the FPU state unchanged and a store writes nothing;
  * the accesses that follow (the C FPU code or the host FPU path's dword pieces) are not
  * checked again. */
+/* fpu_last (fpu.h), the last x87 instruction and memory operand, as in core_dyn_x86/decoder.h: the
+ * opcode and offset of the instruction are only noted, and stored on the way out of the block
+ * (dyn_fpu_last_flush); the address of an operand is stored at once; CS:EIP of the block and the
+ * segment only when the block has not stored them since the last instruction that reads or replaces
+ * fpu_last. Before the instruction, so a page fault finds the record of the one that is run again. */
+static INLINE void dyn_fpu_last_forget(void) {
+	decode.fpu_last.insn=0;
+	decode.fpu_last.ip=false;
+	decode.fpu_last.seg=DRC_EA_SEG_NONE;
+}
+
+static INLINE void dyn_fpu_last_forget_seg(const unsigned int seg) {
+	if (decode.fpu_last.seg == seg) decode.fpu_last.seg=DRC_EA_SEG_NONE;
+}
+
+// uses FC_OP1
+static void dyn_fpu_last_instruction(const unsigned int esc) {
+	const uint32_t modrm=(uint32_t)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm);
+	if (FPU_AccessesPointers(esc,modrm)) {
+		dyn_fpu_last_flush();
+		dyn_fpu_last_forget();
+	}
+	if (!FPU_UpdatesPointers(esc,modrm)) return;
+	if (!decode.fpu_last.ip) {
+		gen_mov_word_to_reg(FC_OP1,&reg_eip,true);
+		gen_mov_word_from_reg(FC_OP1,&fpu_last.eip,true);
+		gen_mov_word_to_reg(FC_OP1,DRCD_SEG_VAL(cs),true);	// Segs.val is a Bitu, the upper half is 0
+		gen_mov_word_from_reg(FC_OP1,&fpu_last.cs,true);
+		decode.fpu_last.ip=true;
+	}
+	decode.fpu_last.insn=((uint32_t)(decode.op_start-decode.code_start) << FPU_LAST_OFFSET_SHIFT) |
+		FPU_LAST_VALID | (cpu.code.big ? FPU_LAST_BIG : 0u) | (esc << 8u) | modrm;
+}
+
+// the memory operand in FC_ADDR (kept), uses FC_OP1
+static void dyn_fpu_last_operand(const unsigned int esc,const uint8_t seg) {
+	if (seg == DRC_EA_SEG_NONE || !FPU_UpdatesPointers(esc,decode.modrm.reg << 3)) return;
+	if (decode.fpu_last.seg != seg) {
+		gen_mov_word_to_reg(FC_OP1,DRCD_SEG_VAL(seg),true);
+		gen_mov_word_from_reg(FC_OP1,&fpu_last.ds,true);
+		MOV_SEG_PHYS_TO_HOST_REG(FC_OP1,seg);
+		gen_mov_word_from_reg(FC_OP1,&fpu_last.ds_base,true);
+		decode.fpu_last.seg=seg;
+	}
+	gen_mov_word_from_reg(FC_ADDR,&fpu_last.ea,true);
+}
+
+static void dyn_fpu_wait();	// decoder.h
+
+// the ModR/M byte of an x87 instruction, and the exception that is pending if the instruction waits for it
+static void dyn_fpu_get_modrm(const unsigned int esc) {
+	dyn_get_modrm();
+	if (FPU_Waits(esc,(Bitu)((decode.modrm.mod << 6) | (decode.modrm.reg << 3) | decode.modrm.rm))) dyn_fpu_wait();
+	if (decode.modrm.mod == 3) dyn_fpu_last_instruction(esc);
+}
+
 static void dyn_fpu_ea_limit_check(const unsigned int esc) {
 	bool write;
 	const uint32_t size=FPU_EAOperandSize(esc,decode.modrm.reg,!decode.big_op,
-	                                      CPU_ArchitectureType == CPU_ARCHTYPE_EXPERIMENTAL,write);
+	                                      CPU_HasFISTTP(),write);
 	if (size && dyn_seg_checked(FC_ADDR)) {
 #ifdef DRC_INLINE_MEM
 		uint8_t* done=gen_seg_limit_inline(FC_ADDR,size,write,decode.ea_seg);
@@ -1241,6 +1425,8 @@ static void dyn_fpu_ea_limit_check(const unsigned int esc) {
 		gen_im_fill(done);
 #endif
 	}
+	dyn_fpu_last_instruction(esc);
+	dyn_fpu_last_operand(esc,decode.ea_seg);
 	decode.ea_seg=DRC_EA_SEG_NONE;
 }
 
@@ -1929,7 +2115,8 @@ static void InitFlagsOptimization(void) {
 // the flags are not required before
 static void InvalidateFlags(void) {
 #ifdef DRC_FLAGS_INVALIDATION
-	for (Bitu ct=0; ct<mf_functions_num; ct++) {
+	// (an instruction that is being dropped decodes as something else, and may need the flags)
+	if (GCC_LIKELY(!decode.pf_abort)) for (Bitu ct=0; ct<mf_functions_num; ct++) {
 		dyn_fill_queued(ct);
 	}
 	dyn_queue_clear();
@@ -1941,7 +2128,8 @@ static void InvalidateFlags(void) {
 // the flags are not required before
 template <typename T> static void InvalidateFlags(const T current_simple_function,Bitu flags_type) {
 #ifdef DRC_FLAGS_INVALIDATION
-	for (Bitu ct=0; ct<mf_functions_num; ct++) {
+	// (an instruction that is being dropped decodes as something else, and may need the flags)
+	if (GCC_LIKELY(!decode.pf_abort)) for (Bitu ct=0; ct<mf_functions_num; ct++) {
 		dyn_fill_queued(ct);
 	}
 	dyn_queue_clear();
@@ -2047,6 +2235,7 @@ static void dyn_pf_drop_insn(void) {
 #ifdef DRC_VFP_FPU
 	dyn_vfp_insn_drop();
 #endif
+	decode.fpu_last=decode.insn_fpu_last;
 	decode.block->link[0].site=nullptr;
 	decode.block->link[1].site=nullptr;
 	InitFlagsOptimization();

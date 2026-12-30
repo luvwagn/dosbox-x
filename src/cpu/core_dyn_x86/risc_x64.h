@@ -556,6 +556,16 @@ static void gen_load_host(void * data,DynReg * dr1,Bitu size) {
 	dr1->flags|=DYNFLG_CHANGED;
 }
 
+static void gen_dop_word_imm(DualOps op,bool dword,DynReg * dr1,Bits imm);
+/* the arithmetic flags of the guest from data (reg_flags after a call that sets them there), tmp is released */
+static void gen_setflags_host(void * data,DynReg * tmp) {
+	gen_protectflags();
+	gen_load_host(data,tmp,4);
+	gen_dop_word_imm(DOP_AND,true,tmp,FMASK_TEST);
+	opcode(FindDynReg(tmp)->index).setea(4,-1,0,CALLSTACK).Emit8(0x89); // mov [rsp+8/40], tmp
+	gen_releasereg(tmp);
+}
+
 static void gen_mov_host(void * data,DynReg * dr1,Bitu size,Bitu di1=0) {
 	int idx = FindDynReg(dr1,size==4)->index;
 	opcode op;
@@ -981,6 +991,18 @@ static void gen_lea_imm_mem(DynReg * ddr,DynReg * dsr,void* data) {
 static void gen_imul_word(bool dword,DynReg * dr1,DynReg * dr2) {
 	// dr1 = dr1*dr2
 	opcode(FindDynReg(dr1)->index,dword).setrm(FindDynReg(dr2)->index).Emit16(0xAF0F);
+	dr1->flags|=DYNFLG_CHANGED;
+}
+
+/* CMOVcc: dr1=dr2 if the condition holds. The guest flags must be active (gen_needflags) */
+static void gen_cmov_word(BranchTypes type,bool dword,DynReg * dr1,DynReg * dr2) {
+	opcode(FindDynReg(dr1)->index,dword).setrm(FindDynReg(dr2)->index).Emit16((uint16_t)(0x400F+((unsigned int)type<<8)));
+	dr1->flags|=DYNFLG_CHANGED;
+}
+
+/* BSWAP (0F C8+r, which has the form of a ModRM byte with reg=1). Changes no flags */
+static void gen_bswap(DynReg * dr1) {
+	opcode(1).setrm(FindDynReg(dr1)->index).Emit8(0x0F);
 	dr1->flags|=DYNFLG_CHANGED;
 }
 
@@ -1421,6 +1443,50 @@ static void gen_dispatch_init(void) {
 static void gen_jmp_x(uint8_t * xto) {
 	cache_addb(0xe9);
 	cache_addd((uint32_t)(xto - ((uint8_t*)cache_rwtox(cache.pos) + 4)));
+}
+
+/* rcx: what the TLB has for the page of CS:EIP, or for the one after it. The registers are stored. */
+static void gen_load_code_tlb(bool next_page) {
+	opcode(1).setabsaddr(&Segs.phys[cs]).Emit8(0x8B);		// mov ecx,[cs base]
+	opcode(1).setabsaddr(&reg_eip).Emit8(0x03);			// add ecx,[eip]
+	opcode(5).setrm(1).setimm(12,1).Emit8(0xC1);			// shr ecx,12
+	opcode(0).set64().setimm((Bitu)&paging.tlb.readhandler[0],8).Emit8Reg(0xB8); // mov rax,readhandler
+	opcode(1).set64().setea(0,1,3,next_page ? 8 : 0).Emit8(0x8B);	// mov rcx,[rax+8*rcx(+8)]
+}
+
+/* gen_jmp_ptr for a link to a block on another page: only while the TLB maps that page to the
+ * code page of the block. The run loop handles the rest, and links it anew. The check is in a stub
+ * (gen_link_check_init), short jumps go over the exits of LOOP and Jcc. */
+static uint8_t * dyn_link_check_stub[2] = {nullptr,nullptr};	/* executable addresses */
+static void gen_jmp_link_checked(CacheBlock * block,Bitu index) {
+	opcode(2).set64().setimm((Bitu)&block->link[index].to,8).Emit8Reg(0xB8); // mov rdx,&link.to
+	gen_jmp_x(dyn_link_check_stub[index]);
+}
+
+/* write the stub at cache.pos (in the stub page) */
+static void gen_link_check_init(Bitu index) {
+	dyn_link_check_stub[index] = (uint8_t*)cache_rwtox(cache.pos);
+	x64gen.flagsactive = false;	/* entered like a block: flags saved on the stack */
+	opcode(2).set64().setea(2,-1,0,0).Emit8(0x8B);			// mov rdx,[rdx]
+	gen_load_code_tlb(false);
+	opcode(1).set64().setea(2,-1,0,(Bits)offsetof(CacheBlock,page.handler)).Emit8(0x3B); // cmp rcx,[rdx+page.handler]
+	uint8_t * miss = gen_create_branch(BR_NZ);
+	opcode(4).setea(2,-1,0,(Bits)offsetof(CacheBlock,cache.xstart)).Emit8(0xFF); // jmp [rdx+cache.xstart]
+	gen_fill_branch(miss);
+	gen_jmp_x(link_blocks[index].cache.xstart);
+}
+
+/* the entry of a block that continues on the next page: BR_CrossPage unless the TLB maps that
+ * page to the code page it was translated from */
+static void gen_crosspage_entry(CacheBlock * block,CodePageHandler * next_page) {
+	gen_load_code_tlb(true);
+	opcode(0).set64().setimm((Bitu)next_page,8).Emit8Reg(0xB8);	// mov rax,next_page
+	opcode(1).set64().setrm(0).Emit8(0x3B);				// cmp rcx,rax
+	uint8_t * miss = gen_create_branch(BR_NZ);
+	gen_jmp_x((uint8_t*)cache_rwtox(block->cache.start));
+	gen_fill_branch(miss);
+	gen_save_host_direct(&cache.block.running,(uintptr_t)block);
+	gen_return(BR_CrossPage);
 }
 
 /* gen_return(BR_Normal) through the dispatch stub (emitting the lookup at each exit

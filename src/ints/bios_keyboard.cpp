@@ -32,6 +32,7 @@
 #include "int10.h"
 #include "jfont.h"
 #include "render.h"
+#include "pas.h"
 
 extern bool kana_input;
 
@@ -629,7 +630,10 @@ static Bitu IRQ1_Handler(void) {
     flags2&=~(0x40+0x20);//remove numlock/capslock pressed (hack for sdl only reporting states)
 #endif
 #if !defined(OSFREE)
-    if (DOS_LayoutKey(scancode,flags1,flags2,flags3)) return CBRET_NONE;
+    if (DOS_LayoutKey(scancode,flags1,flags2,flags3)) {
+        if (!(scancode & 0x80)) PASDriver_Key((uint8_t)scancode);
+        return CBRET_NONE;
+    }
 #endif
 //LOG_MSG("key input %d %d %d %d",scancode,flags1,flags2,flags3);
     switch (scancode) {
@@ -880,6 +884,9 @@ irq1_end:
     mem_writeb(BIOS_KEYBOARD_FLAGS2,flags2);
     mem_writeb(BIOS_KEYBOARD_FLAGS3,flags3);
     mem_writeb(BIOS_KEYBOARD_LEDS,leds);
+#if !defined(OSFREE)
+    if (!(scancode & 0x80)) PASDriver_Key((uint8_t)scancode); /* the volume keys of the Pro AudioSpectrum driver */
+#endif
 
     /* update LEDs on keyboard */
     if (leds_orig != leds) KEYBOARD_SetLEDs(leds);
@@ -1351,6 +1358,34 @@ extern bool INT28_AllowOnce;
 
 bool int16_unmask_irq1_on_read = true;
 bool int16_ah_01_cf_undoc = true;
+
+/* the key that INT 16h AH=00h or 10h just returned is the next one again */
+void INT16_PutBackKey(uint16_t code) {
+    uint16_t start = 0x1e, end = 0x3e;
+    if (IS_PC98_ARCH) {
+        start = 0x502;
+        end = 0x522;
+    }
+    else if (!(machine==MCH_PCJR || machine==MCH_CGA || machine==MCH_OLIVETTI || machine==MCH_3270PC)) {
+        start = mem_readw(BIOS_KEYBOARD_BUFFER_START);
+        end = mem_readw(BIOS_KEYBOARD_BUFFER_END);
+    }
+    const PhysPt headp = IS_PC98_ARCH ? 0x524 : BIOS_KEYBOARD_BUFFER_HEAD, tailp = IS_PC98_ARCH ? 0x526 : BIOS_KEYBOARD_BUFFER_TAIL;
+    uint16_t head = mem_readw(headp);
+    head = (uint16_t)((head <= start ? end : head) - 2u);
+    if (head == mem_readw(tailp)) return; /* full */
+    real_writew(IS_PC98_ARCH ? 0 : 0x40,head,code);
+    mem_writew(headp,head);
+    if (IS_PC98_ARCH) mem_writeb(0x528,mem_readb(0x528) + 1u);
+}
+
+/* true if the CPU is in the stub of INT 16h: waiting in its loop for a key, or, with polled, also at the IRET with
+ * the answer to AH=01h or 11h. At the IRET after AH=00h or 10h the key is gone from the buffer. */
+bool INT16_InStub(bool polled) {
+    if (SegValue(cs) != CB_SEG) return false;
+    const uint32_t start = CB_SOFFSET + (uint32_t)call_int16*CB_SIZE,iret = start + 1u + (uint32_t)CALLBACK_InstrLength();
+    return reg_eip >= start && reg_eip < start + CB_SIZE && (polled || reg_eip != iret);
+}
 
 Bitu INT16_Handler(void) {
     uint16_t temp=0;
