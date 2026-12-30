@@ -1653,6 +1653,17 @@ bool share(int fd, int mode, uint32_t flags) {
 }
 #endif
 
+// Whether LocalFile uses read, write and lseek instead of stdio. Always in Amiga images: stdio
+// reads 1 KB at a time, whatever the program asked for, and each read is a round trip to the
+// Amiga. The descriptor has a cache of its own there (platform/posix/filecache.c), which also
+// lets handles of the same file see each other's writes.
+#if defined(AARPC_AMIGA_IMAGE)
+#include "filecache.h"
+static inline bool DirectFileAccess(void) { return true; }
+#else
+static inline bool DirectFileAccess(void) { return file_access_tries>0; }
+#endif
+
 // Flush the buffers of the other open handles for the same file, so that they see each other's writes,
 // and return whether there are any
 static bool FlushOtherHandles(uint8_t drive, const char *name, const DOS_File *self, bool writing = false) {
@@ -1667,7 +1678,7 @@ static bool FlushOtherHandles(uint8_t drive, const char *name, const DOS_File *s
             lfp->other_handles = true;
             lfp->Flush();
             // a write makes what the other handle has read ahead stale
-            if (writing && file_access_tries<=0) {
+            if (writing && !DirectFileAccess()) {
                 fseek(lfp->fhandle,ftell(lfp->fhandle),SEEK_SET);
                 fflush(lfp->fhandle);
             }
@@ -3044,7 +3055,7 @@ bool LocalFile::Read(uint8_t * data,uint16_t * size) {
 #endif
     if (other_handles) other_handles = FlushOtherHandles(GetDrive(), name, this);
 	if (last_action==WRITE) {
-		if (file_access_tries>0) {
+		if (DirectFileAccess()) {
 			off_t pos = lseek(fileno(fhandle),0,SEEK_CUR);
 			if (pos>-1) lseek(fileno(fhandle),pos,SEEK_SET);
 		} else
@@ -3052,7 +3063,10 @@ bool LocalFile::Read(uint8_t * data,uint16_t * size) {
         if (!newtime) UpdateLocalDateTime();
     }
 	last_action=READ;
-	*size=file_access_tries>0?(uint16_t)read(fileno(fhandle),data,*size):(uint16_t)fread(data,1,*size,fhandle);
+	if (DirectFileAccess()) {
+		const auto got = read(fileno(fhandle),data,*size);
+		*size=got>0?(uint16_t)got:0;
+	} else *size=(uint16_t)fread(data,1,*size,fhandle);
 	/* Fake harddrive motion. Inspector Gadget with soundblaster compatible */
 	/* Same for Igor */
 	/* hardrive motion => unmask irq 2. Only do it when it's masked as unmasking is realitively heavy to emulate */
@@ -3098,14 +3112,14 @@ bool LocalFile::Write(const uint8_t * data,uint16_t * size) {
 #endif
     if (other_handles) other_handles = FlushOtherHandles(GetDrive(), name, this, true);
 	if (last_action==READ) {
-		if (file_access_tries>0) {
+		if (DirectFileAccess()) {
 			off_t pos = lseek(fileno(fhandle),0,SEEK_CUR);
 			if (pos>-1) lseek(fileno(fhandle),pos,SEEK_SET);
 		} else fseek(fhandle,ftell(fhandle),SEEK_SET);
 	}
 	last_action=WRITE;
 	if (*size==0){
-		uint32_t pos=file_access_tries>0?lseek(fileno(fhandle),0,SEEK_CUR):ftell(fhandle);
+		uint32_t pos=DirectFileAccess()?lseek(fileno(fhandle),0,SEEK_CUR):ftell(fhandle);
 #if defined(HX_DOS)
 		/* MinGW's ftruncate goes through ftruncate64, which imports Win32 volume functions the HX DOS
 		 * extender does not provide; msvcrt's _chsize does the same here */
@@ -3114,7 +3128,10 @@ bool LocalFile::Write(const uint8_t * data,uint16_t * size) {
 		return !ftruncate(fileno(fhandle),pos);
 #endif
 	} else {
-		*size=file_access_tries>0?(uint16_t)write(fileno(fhandle),data,*size):(uint16_t)fwrite(data,1,*size,fhandle);
+		if (DirectFileAccess()) {
+			const auto put = write(fileno(fhandle),data,*size);
+			*size=put>0?(uint16_t)put:0;
+		} else *size=(uint16_t)fwrite(data,1,*size,fhandle);
 		return true;
 	}
 }
@@ -3259,12 +3276,12 @@ bool LocalFile::Seek(uint32_t * pos,uint32_t type) {
 #endif
     if (other_handles) other_handles = FlushOtherHandles(GetDrive(), name, this);
 	bool fail;
-	if (file_access_tries>0) fail=lseek(fileno(fhandle),*reinterpret_cast<int32_t*>(pos),seektype)==-1;
+	if (DirectFileAccess()) fail=lseek(fileno(fhandle),*reinterpret_cast<int32_t*>(pos),seektype)==-1;
 	else fail=fseek(fhandle,*reinterpret_cast<int32_t*>(pos),seektype)!=0;
 	if (fail) {
 		// Out of file range, pretend everything is ok
 		// and move file pointer top end of file... ?! (Black Thorne)
-		if (file_access_tries>0)
+		if (DirectFileAccess())
 			lseek(fileno(fhandle),0,SEEK_END);
 		else
 			fseek(fhandle,0,SEEK_END);
@@ -3275,7 +3292,7 @@ bool LocalFile::Seek(uint32_t * pos,uint32_t type) {
 	uint32_t * fake_pos=(uint32_t*)&temppos;
 	*pos=*fake_pos;
 #endif
-	*pos=file_access_tries>0?(uint32_t)lseek(fileno(fhandle),0,SEEK_CUR):(uint32_t)ftell(fhandle);
+	*pos=DirectFileAccess()?(uint32_t)lseek(fileno(fhandle),0,SEEK_CUR):(uint32_t)ftell(fhandle);
 	last_action=NONE;
 	return true;
 }
@@ -3354,13 +3371,16 @@ uint16_t LocalFile::GetInformation(void) {
 
 
 uint32_t LocalFile::GetSeekPos() {
-	return file_access_tries>0?(uint32_t)lseek(fileno(fhandle),0,SEEK_CUR):(uint32_t)ftell( fhandle );
+	return DirectFileAccess()?(uint32_t)lseek(fileno(fhandle),0,SEEK_CUR):(uint32_t)ftell( fhandle );
 }
 
 LocalFile::LocalFile() {}
 
 LocalFile::LocalFile(const char* _name, FILE* handle) : fhandle(handle) {
 	open=true;
+#if defined(AARPC_AMIGA_IMAGE)
+	if (handle) aarpc_file_write_behind(fileno(handle));
+#endif
 	LocalFile::UpdateDateTimeFromHost();
 
 	attr=DOS_ATTR_ARCHIVE;
@@ -3436,9 +3456,12 @@ void LocalFile::Flush(void) {
     if (file_access_tries>0) return;
 #endif
 	if (last_action==WRITE) {
-		if (file_access_tries>0) {
+		if (DirectFileAccess()) {
 			off_t pos = lseek(fileno(fhandle),0,SEEK_CUR);
 			if (pos>-1) lseek(fileno(fhandle),pos,SEEK_SET);
+#if defined(AARPC_AMIGA_IMAGE)
+			aarpc_file_flush(fileno(fhandle));
+#endif
 		} else {
 			fseek(fhandle,ftell(fhandle),SEEK_SET);
 			fflush(fhandle);
