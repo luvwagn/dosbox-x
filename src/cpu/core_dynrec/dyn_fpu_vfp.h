@@ -730,7 +730,11 @@ static uint8_t vfp_call_kind(unsigned int esc) {
 	const Bitu reg=decode.modrm.reg,rm=decode.modrm.rm;
 	if (decode.modrm.mod==3) {
 		switch (esc) {
-		case 0: case 4: return (reg==2 || reg==3) ? VFP_OFF : VFP_T0;
+		// arithmetic, when it does not round to nearest (vfp_can_calculate): the result is in ST(0), or in
+		// ST(i) for the groups 4 and 6
+		case 0: return (reg==2 || reg==3) ? VFP_OFF : VFP_T0;
+		case 4: return (reg==2 || reg==3 || rm>1) ? VFP_OFF : (rm ? VFP_T1 : VFP_T0);
+		case 6: return (reg==2 || reg==3 || rm!=1) ? VFP_OFF : (VFP_POP|VFP_T0);
 		case 1:
 			if (reg==2) return 0;									// FNOP
 			if (reg==4) return (rm==4 || rm==5) ? VFP_T0 : VFP_OFF;	// FTST, FXAM
@@ -753,6 +757,7 @@ static uint8_t vfp_call_kind(unsigned int esc) {
 		}
 	}
 	switch (esc) {
+	case 0: case 2: case 4: case 6: return (reg==2 || reg==3) ? VFP_OFF : VFP_T0;	// arithmetic, as above
 	case 1: return reg==5 ? VFP_FLDCW : (reg==7 ? 0 : (reg==2 ? VFP_T0 : (reg==3 ? VFP_POP : VFP_OFF)));
 	case 3:
 		if (reg==1 || reg==3 || reg==7) return VFP_POP;				// FISTTP, FISTP, FSTP m80
