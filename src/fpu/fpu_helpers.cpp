@@ -608,7 +608,7 @@ static PhysPt FPU_FindEscape(PhysPt code)
 
 } // namespace
 
-FPU_LastInstruction fpu_last;
+// FPU_LastInstruction fpu_last is in cpu.cpp, next to Segs
 
 void FPU_ResolvePointers()
 {

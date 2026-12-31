@@ -266,7 +266,15 @@ extern void GFX_SetTitle(int32_t cycles, int frameskip, Bits timing, bool paused
 
 CPU_Regs cpu_regs;
 CPUBlock cpu;
-Segments Segs;
+#if defined(__arm__) && defined(__ELF__)
+/* The code of the ARMv7 recompiler has the address of Segs in a register: fpu_last, which it writes
+ * for each x87 instruction with a memory operand, next to it takes one instruction instead of three */
+#define CPU_NEAR_SEGS __attribute__((section(".data.near_segs")))
+#else
+#define CPU_NEAR_SEGS
+#endif
+CPU_NEAR_SEGS Segments Segs;
+CPU_NEAR_SEGS FPU_LastInstruction fpu_last;
 uint8_t Segs_fast[8];
 SegCheck Segs_check[8];
 
