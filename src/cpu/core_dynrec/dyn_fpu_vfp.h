@@ -485,10 +485,17 @@ static void vfp_pop(void) {
 
 static unsigned int vfp_st(unsigned int i) { return (vfp.top+i) & 7u; }
 
+// the host rounds to nearest again; keeps the integer flags
+static void vfp_round_nearest(void) {
+	cache_addd( MOV_IMM(HOST_a4,0,0) );
+	cache_addd( VFP_WRSCR(HOST_a4) );
+}
+
 /* dst = op(a, b) as fpu_detail's FPU_HOST_OP: with PE set only the result's exponent has to be
  * looked at; without it the host's inexact flag decides (VFP_EXACT). A zero result is as exact
- * as zero_kind says of zero_a (-1: the result) and zero_b. Only rounding to nearest is done here
- * (vfp_can_calculate), the common code has the other directions. */
+ * as zero_kind says of zero_a (-1: the result) and zero_b. The host rounds to nearest except during
+ * this operation, as with fpu_detail's HostRounding. Where the direction is not known, only nearest
+ * is done here. Quake draws its picture with rounding toward zero. */
 static void vfp_arith(unsigned int dst,uint32_t ins,DynVfpAsideKind zero_kind,int zero_a,int zero_b=0) {
 	if (vfp.rc==0xff) {
 		vfp_base();
@@ -498,14 +505,23 @@ static void vfp_arith(unsigned int dst,uint32_t ins,DynVfpAsideKind zero_kind,in
 	}
 	const unsigned int r=vfp_alloc();
 	ins+=(uint32_t)r << 12;
+	const uint32_t rmode=(vfp.rc==0xff) ? 0 : fpu_detail::ArmRoundingMode(vfp.rc);
+	if (rmode) {
+		cache_addd( MOV_IMM(HOST_a4,rmode << 6,ROTATE_SCALE(16)) );			// mov a4, #rmode << 22
+		cache_addd( VFP_WRSCR(HOST_a4) );
+	}
 	if (!vfp.pe) {
 		vfp_base();
 		vfp_ld_h(HOST_a4,VFP_BASE,&fpu.sw.reg);
 		cache_addd( TST_IMM(HOST_a4,0x20,0) );
-		const unsigned int i=vfp_aside_if(DRC_CC_EQ,VFP_EXACT,ins);
+		const unsigned int i=vfp_aside_if(DRC_CC_EQ,VFP_EXACT,ins,rmode);
 		cache_addd( ins );
+		if (rmode) vfp_round_nearest();
 		vfp_cur->aside[i].back=cache.pos;
-	} else cache_addd( ins );
+	} else {
+		cache_addd( ins );
+		if (rmode) vfp_round_nearest();
+	}
 	cache_addd( VFP_R_FROM_S(HOST_a4,2*r+1) );
 	vfp_test_exponent(HOST_a4,11,2);
 	vfp_aside_if(DRC_CC_LS,zero_kind,(uint32_t)(zero_a<0 ? (int)r : zero_a),(uint32_t)zero_b);
@@ -864,11 +880,6 @@ static void vfp_open_mem(unsigned int esc) {
 	vfp_open(esc);
 }
 
-// add, subtract, multiply, divide and square root: with rounding to nearest (or not known: tested)
-static bool vfp_can_calculate(void) {
-	return vfp.rc==0xff || vfp.rc==FPUControlWord::Nearest;
-}
-
 // the instruction in VFP registers; false when it is not one of those (nothing emitted then)
 static bool vfp_inline(unsigned int esc) {
 	const unsigned int reg=(unsigned int)decode.modrm.reg,rm=decode.modrm.rm;
@@ -880,7 +891,7 @@ static bool vfp_inline(unsigned int esc) {
 	if (decode.modrm.mod!=3) {
 		if (!(esc & 1)) {
 			// ST(0) and a memory operand
-			if (!have0 || ((reg&6)!=2 && !vfp_can_calculate())) return false;
+			if (!have0) return false;
 			vfp_open_mem(esc);
 			vfp_need(st0);
 			vfp_operand((DynVfpOperand)(esc >> 1),1);
@@ -920,7 +931,7 @@ static bool vfp_inline(unsigned int esc) {
 	switch (esc) {
 	case 0:
 		if (reg==2 || reg==3) { compare=true; pops=reg-2; break; }
-		if (!have0 || !havei || !vfp_can_calculate()) return false;
+		if (!have0 || !havei) return false;
 		vfp_open(esc);
 		vfp_need(st0);
 		vfp_arith_op(reg,st0,vfp_need(sti));
@@ -934,7 +945,7 @@ static bool vfp_inline(unsigned int esc) {
 			if (rm!=1) return false;
 			compare=true; pops=2; break;
 		}
-		if (!have0 || !havei || !vfp_can_calculate()) return false;
+		if (!have0 || !havei) return false;
 		vfp_open(esc);
 		vfp_need(sti);
 		// 4 to 7 are the reversed operation first here
@@ -984,7 +995,7 @@ static bool vfp_inline(unsigned int esc) {
 			vfp_close();
 			return true;
 		case 7:
-			if (rm!=2 || !have0 || !vfp_can_calculate()) return false;	// FSQRT
+			if (rm!=2 || !have0) return false;	// FSQRT
 			vfp_open(esc);
 			vfp_need(st0);
 			cache_addd( VFP_R_FROM_S(HOST_a4,2*vfp.dreg[st0]+1) );
@@ -1150,6 +1161,7 @@ static void vfp_fill_aside(DynVfpStub& s,unsigned int i) {
 		cache_addd( a );
 		cache_addd( VFP_RDSCR(HOST_a4) );
 		cache_addd( TST_IMM(HOST_a4,0x10,0) );
+		if (b) vfp_round_nearest();
 		break;
 	}
 	if (s.aside[i].kind==VFP_ZERO && b) {

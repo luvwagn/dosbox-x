@@ -1604,7 +1604,10 @@ void FPU_FSQRT()
     fpu_NeedDouble(TOP);
     fpu_detail::ClearHostExceptions();
     fpu.use80[TOP] = false;
-    fpu.regs[TOP].v = std::sqrt(fpu.regs[TOP].v);
+    {
+        const fpu_detail::HostRounding rounding;
+        fpu.regs[TOP].v = std::sqrt(fpu.regs[TOP].v);
+    }
   #endif
     fpu_detail::SetStatusFromHostExceptions();
 #endif

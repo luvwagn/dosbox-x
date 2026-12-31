@@ -11,6 +11,10 @@
  * the 80-bit arithmetic in software of fpu_soft80.cpp. */
 #if !defined(HAS_LONG_DOUBLE) && !C_FPU_X86
 #define FPU_HOST_DOUBLE 1
+// 32-bit ARM with VFP: the arithmetic with doubles can round in the guest's direction (HostRounding)
+#if defined(__arm__) && defined(__ARM_FP) && (__ARM_FP & 8) && defined(__GNUC__)
+#define FPU_HOST_ROUNDS 1
+#endif
 #endif
 
 namespace fpu_detail {
@@ -21,11 +25,43 @@ extern bool extended_precision;
 soft80::Value SoftValue(int op);
 /* If add, subtract, multiply, divide and square root have to be done in software: also with "fpu precision=double" when
  * the guest does not round to nearest. Programs do that for ceil() and floor(), and count on the direction. To change the
- * rounding direction of the host for each operation is slower (Apple M1), and the rest of the emulator needs nearest. */
+ * rounding direction of the host for each operation is slower (Apple M1), and the rest of the emulator needs nearest.
+ * On 32-bit ARM the software is several times slower than that: there HostRounding changes the direction. */
 inline bool SoftArithmetic()
 {
+#ifdef FPU_HOST_ROUNDS
+    return extended_precision;
+#else
     return extended_precision || fpu.cw.roundMode() != FPUControlWord::RoundMode::Nearest;
+#endif
 }
+#endif
+
+#ifdef FPU_HOST_ROUNDS
+// RMode of FPSCR for a rounding control of the x87: nearest, up, down and zero are 0 to 3 there
+constexpr uint32_t ArmRoundingMode(unsigned rc) { return ((rc & 1U) << 1) | (rc >> 1); }
+
+/* The host rounds as the guest's control word says while this lives. The operands are read from memory and the result is
+ * written to memory meanwhile: the asm keeps the compiler from moving the calculation out of it */
+class HostRounding {
+public:
+    HostRounding() : mode(ArmRoundingMode(static_cast<unsigned>(fpu.cw.RC))) { if (mode) change(); }
+    ~HostRounding() { if (mode) change(); }
+    HostRounding(const HostRounding&) = delete;
+    HostRounding& operator=(const HostRounding&) = delete;
+private:
+    // the first time from nearest (0) to mode, the second time back; the exception flags stay
+    void change() const
+    {
+        uint32_t fpscr;
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr) : : "memory");
+        fpscr ^= mode << 22;
+        __asm__ volatile("vmsr fpscr, %0" : : "r"(fpscr) : "memory");
+    }
+    const uint32_t mode;
+};
+#else
+struct HostRounding { HostRounding() {} };
 #endif
 
 enum class InputClass {
@@ -138,6 +174,7 @@ inline bool InputsOrdinary(int op1, int op2, int nonzero = -1)
  * underflow), the result is kept as it is; else expr is done again between clearing and reading
  * the host flags. dst is not written before that, so expr sees the same operands. */
 #define FPU_HOST_OP(dst, expr) do { \
+        const fpu_detail::HostRounding fpu_host_rounding; \
         if (fpu.sw.PE) { \
             const auto fpu_host_op_r = (expr); \
             if (fpu_detail::HostResultRaisesNothingNew(fpu_host_op_r)) { (dst) = fpu_host_op_r; break; } \
