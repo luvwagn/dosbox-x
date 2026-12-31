@@ -740,6 +740,40 @@ public:
 			writeHandler8(map_w(a),v);
 	}
 
+#if defined(C_AAR)
+	// The dynrec calls direct_write only for accesses within a single page.
+	// In an unbanked 64K aperture the translated low word is the planar offset.
+	template <unsigned plane, unsigned width>
+	static void write_plane(PhysPt a, uint32_t val) {
+		VGAMEM_USEC_write_delay();
+		const PhysPt addr = PAGING_GetPhysicalAddress(a) & 0xffff;
+		uint8_t *dst = vga.mem.linear + (addr << 2) + plane;
+		for (unsigned i = 0; i < width; ++i) {
+			vga_vram_write_trigger_update_planar_mem(addr + i);
+			dst[i * 4] = uint8_t(val >> (i * 8));
+		}
+	}
+
+	template <unsigned plane> void select_plane() {
+		direct_write[0] = write_plane<plane, 1>;
+		direct_write[1] = write_plane<plane, 2>;
+	}
+
+	void select_writes() {
+		if (vgapages.mask == 0xffff && !vga.svga.bank_write_full &&
+		    (vga.mem.memmask & 0x3ffff) == 0x3ffff) {
+			switch (vga.config.full_map_mask) {
+			case 0x000000ff: return select_plane<0>();
+			case 0x0000ff00: return select_plane<1>();
+			case 0x00ff0000: return select_plane<2>();
+			case 0xff000000: return select_plane<3>();
+			}
+		}
+		direct_write[0] = direct_writeb;
+		direct_write[1] = direct_writew;
+	}
+#endif
+
 	void writeb(PhysPt addr, uint8_t val) override {
 		VGAMEM_USEC_write_delay(); do_write<uint8_t>(addr,val);
 	}
@@ -2945,6 +2979,12 @@ static struct vg {
 	VGA_Empty_Handler				empty;
 } vgaph;
 
+#if defined(C_AAR)
+void VGA_SelectPlanarWrites() {
+	vgaph.uvga_fast.select_writes();
+}
+#endif
+
 /* take the pointers back. One that the paging code dropped or replaced meanwhile is not ours any
  * more; where the handler is still in place, no pointer is always right. */
 static void VGA_TrackUnlink(void) {
@@ -3370,6 +3410,10 @@ void VGA_SetupHandlers(void) {
 	}
 	if(svgaCard == SVGA_S3Trio && (vga.s3.ext_mem_ctrl & 0x10))
 		MEM_SetPageHandler(VGA_PAGE_A0, 16, &vgaph.mmio);
+#if defined(C_AAR)
+	// Re-evaluate the aperture and bank even if the page handler didn't change.
+	VGA_SelectPlanarWrites();
+#endif
 
 	/* NTS: Based on a discussion on GitHub [https://github.com/joncampbell123/dosbox-x/issues/4042] and
 	 *      on Vogons [https://www.vogons.org/viewtopic.php?t=45808] it makes logical sense that Chain 4
@@ -3647,6 +3691,11 @@ void POD_Load_VGA_Memory( std::istream& stream )
 
 	// - pure struct data
 	READ_POD( &vgapages, vgapages );
+#if defined(C_AAR)
+	// VGA rebuilds its handlers after loading. EGA keeps the existing handler,
+	// so its direct writes must follow the restored map mask and aperture.
+	if (IS_EGA_ARCH) VGA_SelectPlanarWrites();
+#endif
 
 	// - static classes
 	//READ_POD( &vgaph, vgaph );
