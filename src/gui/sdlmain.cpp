@@ -385,6 +385,7 @@ bool isDBCSCP(), InitCodePage();
 SDL_Block sdl;
 
 #if defined(C_AAR)
+#include "SDL_aar.h" /* dosbox-x-aar: AARSDL_SetWindowed */
 /* An AAR display is a screen of its own, with nothing to point at but the DOSBox-X
  * menu bar. So with autolock=false, where a click does not capture the mouse either,
  * the host's pointer stays hidden (the [sdl] section's setup hides it) and the requests below
@@ -3259,6 +3260,17 @@ static void SwitchFullScreen(bool pressed) {
         return;
 
     GFX_LosingFocus();
+#if defined(C_AAR)
+    /* AAR: between a screen of its own and a window on the Workbench screen */
+    if (!sdl.desktop.fullscreen) {
+        Section_prop *sec = static_cast<Section_prop *>(control->GetSection("sdl"));
+        const bool window = !sec->Get_bool("workbench window");
+        SetVal("sdl", "workbench window", window ? "true" : "false");
+        AARSDL_SetWindowed(sdl.window, window ? SDL_TRUE : SDL_FALSE);
+        GFX_ResetScreen();
+        return;
+    }
+#endif
     if (sdl.desktop.lazy_fullscreen) {
         LOG_MSG("GFX LF: fullscreen switching not supported");
     } else {
@@ -4008,6 +4020,9 @@ static void GUI_StartUp() {
         sdl.desktop.full.height_auto = true;
         sdl.desktop.full.height=height;
     }
+#if defined(C_AAR)
+    AARSDL_SetWindowed(sdl.window, section->Get_bool("workbench window") ? SDL_TRUE : SDL_FALSE);
+#endif
     sdl.mouse.autoenable=section->Get_bool("autolock");
     if (!sdl.mouse.autoenable && sdl.desktop.want_type != SCREEN_GAMELINK) SDL_ShowCursor(SDL_DISABLE);
     sdl.mouse.autolock=false;
@@ -6988,6 +7003,14 @@ void SDL_SetupConfigSection() {
     Pbool = sdl_sec->Add_bool("fullscreen",Property::Changeable::Always,false);
     Pbool->Set_help("Start DOSBox-X directly in fullscreen. (Press [F11/F12]+F to go back)");
     Pbool->SetBasic(true);
+
+#if defined(C_AAR)
+    Pbool = sdl_sec->Add_bool("workbench window",Property::Changeable::OnlyAtStart,false);
+    Pbool->Set_help("AAR: show the picture in a window on the Workbench screen instead of on a screen of its own.\n"
+                    "The Workbench screen needs 16 or more bits per pixel. The picture is converted to its pixel\n"
+                    "format, so this is slower than a screen of its own. Help+F (or F12+F) switches between the two.");
+    Pbool->SetBasic(true);
+#endif
 
     Pbool = sdl_sec->Add_bool("fulldouble",Property::Changeable::Always,false);
     Pbool->Set_help("Use double buffering in fullscreen. It can reduce screen flickering, but it can also result in a slow DOSBox-X.");
