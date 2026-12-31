@@ -29,6 +29,9 @@ extern bool vga_ignore_extended_memory_bit;
 
 extern bool vga_render_on_demand;
 void VGA_RenderOnDemandUpTo(void);
+#if defined(C_AAR)
+void VGA_SelectPlanarWrites();
+#endif
 
 Bitu read_p3c4(Bitu /*port*/,Bitu /*iolen*/) {
 	return seq(index);
@@ -179,6 +182,9 @@ void write_p3c5(Bitu /*port*/,Bitu val,Bitu iolen) {
 		vga.config.full_not_map_mask=~vga.config.full_map_mask;
 		cmplx |= VGA_ComplexityCheck_MAP_MASK();
 		if (cmplx != 0) VGA_SetupHandlers();
+#if defined(C_AAR)
+		else if (!vga.config.chained) VGA_SelectPlanarWrites();
+#endif
 		/*
 			0  Enable writes to plane 0 if set
 			1  Enable writes to plane 1 if set
