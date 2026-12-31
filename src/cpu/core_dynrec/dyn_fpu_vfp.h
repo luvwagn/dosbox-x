@@ -51,6 +51,7 @@ struct DynVfpState {
 	bool base;			// VFP_BASE holds the address of fpu (vfp_base)
 	bool c1clr;			// C1 is 0, not yet written to the status word
 	bool a4sw;			// a4 holds the status word (after a compare)
+	bool dir;			// the host rounds in the guest's direction (rc), not to nearest (vfp_arith)
 	uint8_t rc;			// rounding control, 0xff when not known
 	uint8_t top;		// the guest's TOP
 	uint8_t mtop;		// TOP in fpu.sw
@@ -61,7 +62,7 @@ struct DynVfpState {
 	uint8_t dreg[8];	// d8-d15 of each VFP_DOUBLE register
 };
 
-enum DynVfpAsideKind : uint8_t { VFP_ZERO, VFP_EITHER_ZERO, VFP_BOTH_ZERO, VFP_EXACT };
+enum DynVfpAsideKind : uint8_t { VFP_ZERO, VFP_EITHER_ZERO, VFP_BOTH_ZERO, VFP_EXACT, VFP_ROUNDED, VFP_ZERO80 };
 
 struct DynVfpStub {
 	DrcInlineMemFix fix;			// the branches to the common code
@@ -94,7 +95,8 @@ static Bitu vfp_marked=0;				// entries of it that are set
 static Bitu vfp_flush_bytes=0;			// code size of those
 static bool vfp_last=false;				// the last instruction was an x87 one done here
 static struct { DynVfpState state; unsigned int stubs; Bitu flush_bytes; } vfp_insn;
-static Bitu vfp_stub_bytes_max=344;
+static const uint8_t * vfp_nearest_end=nullptr;	// the code behind the vfp_round of dyn_vfp_insn_start, if it made one
+static Bitu vfp_stub_bytes_max=384;
 #define VFP_COUNTS 1024u
 static uint8_t vfp_respec[VFP_COUNTS];	// how often a block was translated again, by the address of its first x87 instruction
 static uint16_t vfp_left[VFP_COUNTS];	// how often a block was left by dyn_vfp_slow_done, by its address
@@ -162,6 +164,12 @@ static void vfp_base(void) {
 	vfp.base=true;
 }
 
+// FPSCR for rounding control rc of the x87, through r; keeps the integer flags
+static void vfp_round(unsigned int rc,HostReg r) {
+	cache_addd( MOV_IMM(r,fpu_detail::ArmRoundingMode(rc) << 6,ROTATE_SCALE(16)) );	// mov r, #mode << 22
+	cache_addd( VFP_WRSCR(r) );
+}
+
 /* what has to be written for the memory to hold state s */
 static uint8_t vfp_valid_diff(const DynVfpState& s) {
 	uint8_t diff=0;
@@ -180,7 +188,7 @@ static Bitu vfp_count(uint8_t bits) {
 // the instructions vfp_flush emits for s, in bytes (at most)
 static Bitu vfp_flush_size(const DynVfpState& s) {
 	if (!s.on) return 0;
-	return 4*(2 + vfp_count(s.dirty) + 2 + vfp_count(vfp_valid_diff(s)) + 4);
+	return 4*(2 + vfp_count(s.dirty) + 2 + vfp_count(vfp_valid_diff(s)) + 4 + (s.dir ? 2 : 0));
 }
 
 // fpu.sw with TOP and C1 as in s: the RMW through base, in reg r. clear and set: more bits, << 8
@@ -192,8 +200,9 @@ static void vfp_sw_update(const DynVfpState& s,HostReg base,HostReg r,uint32_t c
 	if (s.mtop!=s.top && s.top) cache_addd( ORR_IMM(r,r,(uint32_t)s.top << 3,ROTATE_SCALE(8)) );
 }
 
-// write what s keeps in registers or in the translator back to fpu.*; uses base and ip
+// write what s keeps in registers or in the translator back to fpu.*, and round to nearest; uses base and ip
 static void vfp_flush(const DynVfpState& s,HostReg base,bool have_base) {
+	if (s.dir) vfp_round(FPUControlWord::Nearest,temp1);
 	const uint8_t diff=vfp_valid_diff(s);
 	const bool sw=s.mtop!=s.top || s.c1clr;
 	if (!s.dirty && !diff && !sw) return;
@@ -223,6 +232,7 @@ static void vfp_flushed(DynVfpState& s) {
 	s.dirty=0;
 	s.mtop=s.top;
 	s.c1clr=false;
+	s.dir=false;
 }
 
 // the exits added to save_info_dynrec since the last call write back the state as it is now
@@ -253,6 +263,21 @@ static void dyn_vfp_insn_start(void) {
 	vfp_insn.state=vfp;
 	vfp_insn.stubs=vfp_stubs;
 	vfp_insn.flush_bytes=vfp_flush_bytes;
+	// dyn_pf_drop_insn goes back to before this, and vfp_insn.state is the state there
+	vfp_nearest_end=nullptr;
+	if (vfp.dir) {
+		vfp_round(FPUControlWord::Nearest,temp1);
+		vfp.dir=false;
+		vfp_nearest_end=cache.pos;
+	}
+}
+
+// at the start of an x87 instruction: the direction stays, the code that dyn_vfp_insn_start just made for the others goes
+static void vfp_keep_direction(void) {
+	if (vfp_nearest_end!=cache.pos) return;
+	cache.pos-=8;
+	vfp.dir=true;
+	vfp_nearest_end=nullptr;
 }
 
 // dyn_pf_drop_insn: the code of the current instruction is dropped
@@ -485,43 +510,39 @@ static void vfp_pop(void) {
 
 static unsigned int vfp_st(unsigned int i) { return (vfp.top+i) & 7u; }
 
-// the host rounds to nearest again; keeps the integer flags
-static void vfp_round_nearest(void) {
-	cache_addd( MOV_IMM(HOST_a4,0,0) );
-	cache_addd( VFP_WRSCR(HOST_a4) );
+// the host rounds in the guest's direction, which is known, from here on
+static void vfp_direction(void) {
+	if (vfp.rc==FPUControlWord::Nearest || vfp.dir) return;
+	vfp_round(vfp.rc,HOST_a4);
+	vfp.dir=true;
 }
 
 /* dst = op(a, b) as fpu_detail's FPU_HOST_OP: with PE set only the result's exponent has to be
  * looked at; without it the host's inexact flag decides (VFP_EXACT). A zero result is as exact
- * as zero_kind says of zero_a (-1: the result) and zero_b. The host rounds to nearest except during
- * this operation, as with fpu_detail's HostRounding. Where the direction is not known, only nearest
- * is done here. Quake draws its picture with rounding toward zero. */
+ * as zero_kind says of zero_a (-1: the result) and zero_b. The host rounds as the guest wants,
+ * as with fpu_detail's HostRounding. Setting the direction waits for the operations in flight, so it stays
+ * (vfp.dir) until something else than an x87 instruction done here follows: nothing in those minds. Quake
+ * draws its picture with rounding toward zero. Where the direction is not known, nearest is the fast
+ * path and VFP_ROUNDED does the others. */
 static void vfp_arith(unsigned int dst,uint32_t ins,DynVfpAsideKind zero_kind,int zero_a,int zero_b=0) {
+	const unsigned int r=vfp_alloc();
+	ins+=(uint32_t)r << 12;
+	int rounded=-1;
 	if (vfp.rc==0xff) {
 		vfp_base();
 		vfp_ld_h(HOST_a4,VFP_BASE,&fpu.cw.reg);
 		cache_addd( TST_IMM(HOST_a4,0x0c,ROTATE_SCALE(8)) );				// tst a4, #0xc00
-		vfp_slow_if(DRC_CC_NE);
-	}
-	const unsigned int r=vfp_alloc();
-	ins+=(uint32_t)r << 12;
-	const uint32_t rmode=(vfp.rc==0xff) ? 0 : fpu_detail::ArmRoundingMode(vfp.rc);
-	if (rmode) {
-		cache_addd( MOV_IMM(HOST_a4,rmode << 6,ROTATE_SCALE(16)) );			// mov a4, #rmode << 22
-		cache_addd( VFP_WRSCR(HOST_a4) );
-	}
+		rounded=(int)vfp_aside_if(DRC_CC_NE,VFP_ROUNDED,ins,vfp.pe ? 0 : 1);
+	} else vfp_direction();
 	if (!vfp.pe) {
 		vfp_base();
 		vfp_ld_h(HOST_a4,VFP_BASE,&fpu.sw.reg);
 		cache_addd( TST_IMM(HOST_a4,0x20,0) );
-		const unsigned int i=vfp_aside_if(DRC_CC_EQ,VFP_EXACT,ins,rmode);
+		const unsigned int i=vfp_aside_if(DRC_CC_EQ,VFP_EXACT,ins);
 		cache_addd( ins );
-		if (rmode) vfp_round_nearest();
 		vfp_cur->aside[i].back=cache.pos;
-	} else {
-		cache_addd( ins );
-		if (rmode) vfp_round_nearest();
-	}
+	} else cache_addd( ins );
+	if (rounded>=0) vfp_cur->aside[rounded].back=cache.pos;
 	cache_addd( VFP_R_FROM_S(HOST_a4,2*r+1) );
 	vfp_test_exponent(HOST_a4,11,2);
 	vfp_aside_if(DRC_CC_LS,zero_kind,(uint32_t)(zero_a<0 ? (int)r : zero_a),(uint32_t)zero_b);
@@ -568,10 +589,10 @@ static void vfp_compare(unsigned int src,unsigned int pops) {
 
 /* memory operands: the address is in FC_ADDR, the limit was checked */
 
-// the 8 bytes at FC_ADDR, or the host address of them in ip for a write
-static void vfp_mem64(bool write) {
+// the first 8 of the 8 or 10 bytes at FC_ADDR, and the host address in ip
+static void vfp_mem(unsigned int size,bool write) {
 	cache_addd( MOV_REG_LSL_IMM(temp1,FC_ADDR,20) );						// mov ip, addr, lsl #20
-	cache_addd( 0xe3700000u+((uint32_t)temp1 << 16)+7u+(12u << 7) );		// cmn ip, #7 << 20
+	cache_addd( 0xe3700000u+((uint32_t)temp1 << 16)+(size-1u)+(12u << 7) );	// cmn ip, #(size-1) << 20
 	vfp_slow_if(DRC_CC_CS);													// a page crossing
 	cache_addd( MOV_REG_LSR_IMM(temp1,FC_ADDR,12) );
 	if (write) cache_addd( ADD_IMM(temp2,DRC_TLB_READ,1,10) );				// the write table
@@ -598,7 +619,7 @@ static void vfp_operand(DynVfpOperand type,unsigned int d) {
 		vfp_aside_if(DRC_CC_LS,VFP_ZERO,d);
 		break;
 	case VFP_F64:
-		vfp_mem64(false);
+		vfp_mem(8,false);
 		cache_addd( VFP_D_FROM_RR(d,HOST_a1,HOST_a2) );
 		vfp_test_exponent(HOST_a2,11,1);
 		vfp_aside_if(DRC_CC_LS,VFP_ZERO,d);
@@ -693,35 +714,41 @@ static void vfp_store_f32(unsigned int pops) {
 
 static void vfp_store_f64(unsigned int pops) {
 	cache_addd( VFP_RR_FROM_D(HOST_a1,HOST_a2,vfp.dreg[vfp.top]) );
-	vfp_mem64(true);
+	vfp_mem(8,true);
 	cache_addd( STR_IMM(HOST_a1,temp1,0) );
 	cache_addd( STR_IMM(HOST_a2,temp1,4) );
 	vfp_store_done(false,pops);
 }
 
-// FIST m32 with rounding to nearest or toward zero
+// FIST m32
 static void vfp_store_i32(unsigned int pops) {
 	const unsigned int d=vfp.dreg[vfp.top];
-	const bool nearest=vfp.rc!=FPUControlWord::Chop;
+	const bool chop=vfp.rc==FPUControlWord::Chop;
 	if (!vfp.pe || vfp.rc==0xff) vfp_base();
 	if (vfp.rc==0xff) {
-		vfp_get_rc(temp3);
-		cache_addd( CMP_IMM(temp3,0,0) );
-		cache_addd( VFP_IF(DRC_CC_EQ,VFP_S32_ROUND(0u,d)) );
-		cache_addd( VFP_IF(DRC_CC_NE,VFP_S32_CHOP(0u,d)) );
-	} else cache_addd( nearest ? VFP_S32_ROUND(0u,d) : VFP_S32_CHOP(0u,d) );
+		vfp_ld_h(HOST_a4,VFP_BASE,&fpu.cw.reg);
+		cache_addd( AND_IMM(HOST_a4,HOST_a4,0x0c,ROTATE_SCALE(8)) );
+		cache_addd( VFP_S32_ROUND(0u,d) );
+		cache_addd( VFP_CMP_IMM8(HOST_a4,0x0c,8) );
+		cache_addd( VFP_IF(DRC_CC_EQ,VFP_S32_CHOP(0u,d)) );
+		cache_addd( VFP_IF(DRC_CC_NE,CMP_IMM(HOST_a4,0,0)) );
+		vfp_aside_if(DRC_CC_NE,VFP_ROUNDED,VFP_S32_ROUND(0u,d),0);
+	} else {
+		if (!chop) vfp_direction();
+		cache_addd( chop ? VFP_S32_CHOP(0u,d) : VFP_S32_ROUND(0u,d) );
+	}
 	cache_addd( VFP_R_FROM_S(HOST_a1,0) );
 	// 80000000h and 7FFFFFFFh are also what a value out of range gives
 	cache_addd( ADD_IMM(HOST_a4,HOST_a1,2,ROTATE_SCALE(30)) );				// add a4, a1, #0x80000000
 	cache_addd( ADD_IMM(HOST_a4,HOST_a4,1,0) );
 	cache_addd( CMP_IMM(HOST_a4,1,0) );
 	vfp_slow_if(DRC_CC_LS);
-	if (nearest || !vfp.pe) {
+	if (!chop || !vfp.pe) {
 		cache_addd( VFP_D_FROM_S32(1,0u) );
 		cache_addd( VFP_OP2(VFP_CMP,1,d) );
 		cache_addd( VFP_FLAGS );
 	}
-	if (nearest) {
+	if (!chop) {
 		// C1: the magnitude was rounded up, that is value > d for a positive d and < for a negative
 		cache_addd( VFP_R_FROM_S(HOST_a4,2*d+1) );
 		cache_addd( MOV_REG_LSR_IMM(HOST_a4,HOST_a4,31) );
@@ -730,12 +757,66 @@ static void vfp_store_i32(unsigned int pops) {
 		cache_addd( VFP_IF(DRC_CC_MI,MOV_REG_LSL_IMM(HOST_lr,HOST_a4,0)) );		// movmi lr, a4
 	}
 	if (!vfp.pe) vfp_inexact_needs_pe(DRC_CC_EQ);
-	if (vfp.rc==0xff) {
-		cache_addd( CMP_IMM(temp3,0,0) );
-		cache_addd( VFP_IF(DRC_CC_NE,MOV_IMM(HOST_lr,0,0)) );
-	}
 	gen_im_tlb_access(vfp_cur->fix,FC_ADDR,HOST_a1,4,true);
-	vfp_store_done(nearest,pops);
+	vfp_store_done(!chop,pops);
+}
+
+/* FLD m80 of a zero or of a value that is an ordinary double (what FSTP m80 saved, mostly). Others go
+ * to the common code and stay 80-bit values, so the register is not taken for a double after this. */
+static void vfp_load_f80(void) {
+	const unsigned int p=vfp_st(7);
+	const HostReg lo=HOST_a1,hi=HOST_a2,se=HOST_a3;
+	vfp_need_empty(p);
+	vfp_base();
+	vfp_mem(10,false);
+	cache_addd( LDRH_IMM(se,temp1,8) );
+	cache_addd( MOV_REG_LSL_IMM(HOST_a4,lo,21) | (1u << 20) );				// movs a4, lo, lsl #21: the bits a double has not
+	vfp_slow_if(DRC_CC_NE);
+	cache_addd( VFP_UBFX(HOST_a4,se,0u,15u) );
+	cache_addd( SUB_IMM(HOST_a4,HOST_a4,0x3c,ROTATE_SCALE(8)) );			// sub a4, a4, #0x3c00: the double's exponent
+	cache_addd( SUB_IMM(HOST_lr,HOST_a4,1,0) );
+	cache_addd( CMP_IMM(HOST_lr,0x7e,ROTATE_SCALE(4)) );
+	const unsigned int zero=vfp_aside_if(DRC_CC_HI,VFP_ZERO80,0);
+	cache_addd( CMP_IMM(hi,0,0) );
+	vfp_slow_if(DRC_CC_PL);													// no integer bit
+	cache_addd( MOV_REG_LSR_IMM(lo,lo,11) );
+	cache_addd( ORR_REG_LSL_IMM(lo,lo,hi,21) );
+	cache_addd( VFP_UBFX(hi,hi,11u,20u) );
+	cache_addd( BFI(hi,HOST_a4,20,11) );
+	cache_addd( MOV_REG_LSR_IMM(se,se,15) );
+	vfp_cur->aside[zero].back=cache.pos;
+	cache_addd( BFI(hi,se,31,1) );
+	cache_addd( VFP_D_FROM_RR(0,lo,hi) );
+	vfp_st_d(0,VFP_BASE,p);
+	cache_addd( MOV_IMM(HOST_a4,1,0) );
+	vfp_st_b(HOST_a4,VFP_BASE,&fpu.regvalid[p]);
+	cache_addd( MOV_IMM(HOST_a4,0,0) );
+	vfp_st_b(HOST_a4,VFP_BASE,&fpu.use80[p]);
+	vfp.top=(uint8_t)p;
+	vfp.tag[p]=VFP_UNKNOWN;
+	vfp.mv|=(uint8_t)(1u << p);
+	vfp.u80z&=(uint8_t)~(1u << p);
+	vfp.c1clr=true;
+}
+
+// FSTP m80
+static void vfp_store_f80(void) {
+	const HostReg lo=HOST_a1,hi=HOST_lr,se=HOST_a3;
+	cache_addd( VFP_RR_FROM_D(lo,HOST_a2,vfp.dreg[vfp.top]) );
+	cache_addd( VFP_UBFX(se,HOST_a2,20u,11u) );
+	cache_addd( MOV_REG_LSR_IMM(HOST_a4,HOST_a2,31) );
+	cache_addd( MOV_REG_LSL_IMM(hi,HOST_a2,11) );
+	cache_addd( ORR_REG_LSR_IMM(hi,hi,lo,21) );
+	cache_addd( MOV_REG_LSL_IMM(lo,lo,11) );
+	cache_addd( CMP_IMM(se,0,0) );											// a zero, or
+	cache_addd( VFP_IF(DRC_CC_NE,ORR_IMM(hi,hi,2,ROTATE_SCALE(30))) );		// the integer bit
+	cache_addd( VFP_IF(DRC_CC_NE,ADD_IMM(se,se,0x3c,ROTATE_SCALE(8))) );	// and the exponent's bias
+	cache_addd( ORR_REG_LSL_IMM(se,se,HOST_a4,15) );
+	vfp_mem(10,true);
+	cache_addd( STR_IMM(lo,temp1,0) );
+	cache_addd( STR_IMM(hi,temp1,4) );
+	cache_addd( STRH_IMM(se,temp1,8) );
+	vfp_store_done(false,1);
 }
 
 /* the instructions that stay calls of the common FPU code: how they change the stack */
@@ -746,7 +827,7 @@ static uint8_t vfp_call_kind(unsigned int esc) {
 	const Bitu reg=decode.modrm.reg,rm=decode.modrm.rm;
 	if (decode.modrm.mod==3) {
 		switch (esc) {
-		// arithmetic, when it does not round to nearest (vfp_can_calculate): the result is in ST(0), or in
+		// arithmetic with an empty register or the like: the result is in ST(0), or in
 		// ST(i) for the groups 4 and 6
 		case 0: return (reg==2 || reg==3) ? VFP_OFF : VFP_T0;
 		case 4: return (reg==2 || reg==3 || rm>1) ? VFP_OFF : (rm ? VFP_T1 : VFP_T0);
@@ -871,6 +952,12 @@ static bool vfp_start(void) {
 	return true;
 }
 
+// before the direction changes: to nearest
+static void vfp_nearest(void) {
+	if (vfp.dir) vfp_round(FPUControlWord::Nearest,HOST_a4);
+	vfp.dir=false;
+}
+
 // the memory operand's address in FC_ADDR, its limit checked, and the instruction opened
 static void vfp_open_mem(unsigned int esc) {
 	dyn_vfp_mark();
@@ -912,12 +999,54 @@ static bool vfp_inline(unsigned int esc) {
 			return true;
 		}
 		if ((reg==2 || reg==3) && type!=VFP_I16) {	// FST(P), FIST(P)
-			if (!have0 || (type!=VFP_F64 && !rounds)) return false;
+			if (!have0 || (type==VFP_F32 && !rounds)) return false;
 			vfp_open_mem(esc);
 			vfp_need(st0);
 			if (type==VFP_F32) vfp_store_f32(reg==3 ? 1 : 0);
 			else if (type==VFP_F64) vfp_store_f64(reg==3 ? 1 : 0);
 			else vfp_store_i32(reg==3 ? 1 : 0);
+			vfp_close();
+			return true;
+		}
+		if (esc==3 && reg==5) {								// FLD m80
+			if (!room) return false;
+			vfp_open_mem(esc);
+			vfp_load_f80();
+			vfp_close();
+			return true;
+		}
+		if (esc==3 && reg==7) {								// FSTP m80
+			if (!have0) return false;
+			vfp_open_mem(esc);
+			vfp_need(st0);
+			vfp_store_f80();
+			vfp_close();
+			return true;
+		}
+		if (esc==1 && reg==5 && FPU_ArchitectureType>FPU_ARCHTYPE_8087) {	// FLDCW
+			// nothing is pending: when nothing is with the new masks either, ES, B and the IRQ stay as they are
+			vfp_open_mem(esc);
+			vfp_nearest();
+			vfp_base();
+			gen_im_tlb_access(vfp_cur->fix,FC_ADDR,HOST_a1,2,false);
+			vfp_ld_h(HOST_a4,VFP_BASE,&fpu.sw.reg);
+			cache_addd( BIC_REG_LSL_IMM(HOST_a4,HOST_a4,HOST_a1,0) );
+			cache_addd( TST_IMM(HOST_a4,0x3f,0) );
+			vfp_slow_if(DRC_CC_NE);
+			// as FPUControlWord's operator=
+			cache_addd( VFP_UBFX(HOST_a1,HOST_a1,0u,13u) );
+			cache_addd( BIC_IMM(HOST_a1,HOST_a1,0x80,0) );
+			cache_addd( ORR_IMM(HOST_a1,HOST_a1,0x40,0) );
+			vfp_st_h(HOST_a1,VFP_BASE,&fpu.cw.reg);
+			vfp.rc=0xff;
+			vfp_close();
+			return true;
+		}
+		if (esc==1 && reg==7) {								// FNSTCW
+			vfp_open_mem(esc);
+			vfp_base();
+			vfp_ld_h(HOST_a1,VFP_BASE,&fpu.cw.reg);
+			gen_im_tlb_access(vfp_cur->fix,FC_ADDR,HOST_a1,2,true);
 			vfp_close();
 			return true;
 		}
@@ -1088,6 +1217,7 @@ fst:
  * the code of dyn_fpu.h as without this file (nothing read or emitted then). */
 static bool dyn_vfp_instruction(unsigned int esc) {
 	if (vfp.off) return false;
+	vfp_keep_direction();
 	if (!vfp.on) dyn_fpu_pre_instruction();
 	dyn_get_modrm();
 	dyn_fpu_decoded=1;
@@ -1161,7 +1291,28 @@ static void vfp_fill_aside(DynVfpStub& s,unsigned int i) {
 		cache_addd( a );
 		cache_addd( VFP_RDSCR(HOST_a4) );
 		cache_addd( TST_IMM(HOST_a4,0x10,0) );
-		if (b) vfp_round_nearest();
+		break;
+	case VFP_ROUNDED:					// do operation a in the direction of the control word in a4
+		if (b) {						// an inexact result needs PE set already
+			vfp_ld_h(HOST_lr,VFP_BASE,&fpu.sw.reg);
+			cache_addd( TST_IMM(HOST_lr,0x20,0) );
+			gen_im_jcc(s.fix,B_COND(DRC_CC_EQ));
+		}
+		cache_addd( VFP_UBFX(HOST_lr,HOST_a4,11u,1u) );
+		cache_addd( VFP_UBFX(HOST_a4,HOST_a4,10u,1u) );
+		cache_addd( ORR_REG_LSL_IMM(HOST_a4,HOST_lr,HOST_a4,1) );
+		cache_addd( MOV_REG_LSL_IMM(HOST_a4,HOST_a4,22) );
+		cache_addd( VFP_WRSCR(HOST_a4) );
+		cache_addd( a );
+		vfp_round(FPUControlWord::Nearest,HOST_a4);
+		gen_im_b_to(s.aside[i].back);
+		return;
+	case VFP_ZERO80:					// vfp_load_f80: go on if all but the sign is zero
+		cache_addd( VFP_UBFX(HOST_lr,HOST_a3,0u,15u) );
+		cache_addd( ORR_REG_LSL_IMM(HOST_lr,HOST_lr,HOST_a1,0) );
+		cache_addd( ORR_REG_LSL_IMM(HOST_lr,HOST_lr,HOST_a2,0) );
+		cache_addd( CMP_IMM(HOST_lr,0,0) );
+		cache_addd( MOV_REG_LSR_IMM(HOST_a3,HOST_a3,15) );
 		break;
 	}
 	if (s.aside[i].kind==VFP_ZERO && b) {
@@ -1186,6 +1337,7 @@ static void vfp_fill_stub(DynVfpStub& s) {
 	gen_im_fill_all(s.fix);
 
 	vfp_flush(s.before,HOST_lr,false);
+	if (s.after.dir && !s.before.dir) vfp_round(FPUControlWord::Nearest,temp1);
 	decode.modrm.mod=s.mod;
 	decode.modrm.reg=s.reg;
 	decode.modrm.rm=s.rm;
@@ -1253,6 +1405,7 @@ static void vfp_fill_stub(DynVfpStub& s) {
 		if (a.mtop) cache_addd( ORR_IMM(temp1,temp1,(uint32_t)a.mtop << 3,ROTATE_SCALE(8)) );
 		vfp_st_h(temp1,VFP_BASE,&fpu.sw.reg);
 	}
+	if (a.dir) vfp_round(a.rc,temp1);
 	if (a.a4sw) vfp_ld_h(HOST_a4,VFP_BASE,&fpu.sw.reg);
 	gen_im_b_to(s.back);
 }

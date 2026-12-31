@@ -374,7 +374,7 @@ static CacheBlockDynRec * CreateCacheBlock(CodePageHandlerDynRec * codepage,Phys
 #endif
 		decode.insn_fpu_last=decode.fpu_last;
 		sti_shadow=false;
-		op_pos=cache.pos;
+		op_pos=decode.insn_cache_pos;	// dyn_vfp_instruction may take back what dyn_vfp_insn_start made
 		op_stubs=used_save_info_dynrec;
 		started=true;
 		// Init prefixes
